@@ -1,8 +1,10 @@
 data/raw/
 data/processed/
+src/data/
 __pycache__/
 *.pyc
 *.npz
 *.pkl
 models/
+.ipynb_checkpoints/
 
