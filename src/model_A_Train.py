@@ -98,7 +98,7 @@ art_q_vec = art_q_vectorizer.fit_transform(train_artq)
 opt_vec   = opt_vectorizer.fit_transform(train_opt)
 
 def cosine_sim_features(df, artq_vect, opt_vect):
-    """Row-wise cosine similarity between (article+question) and option."""
+   
     artq = (df["article"].str[:400] + " " + df["question"]).tolist()
     opts = df["option_text"].tolist()
     aq_mat  = artq_vect.transform(artq)
