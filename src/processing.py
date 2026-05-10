@@ -1,4 +1,4 @@
-<<<<<<< HEAD
+
 """
 processing.py — RACE Dataset Preprocessing
 ==========================================
@@ -7,7 +7,6 @@ we extract the TOP-3 most relevant sentences from the full article
 for each (question + option) pair using Jaccard word overlap.
 This is the single biggest accuracy driver for classical ML on RACE.
 """
-=======
 import re
 import os
 import sys
@@ -22,7 +21,6 @@ from dataLoader import load_data, BASE_DIR
 
 ARTICLE_TRUNC = 500  # chars kept from article when building `combined`
 
->>>>>>> 8c0ffb2b31a2d9cc814a1ec130107c39e5c5f6b2
 
 import re
 import os
@@ -46,7 +44,6 @@ def clean(text):
     return text
 
 
-<<<<<<< HEAD
 # ── Smart Sentence Extraction ──────────────────────────────────────────────────
 def get_relevant_sentences(article_clean, query_clean, top_k=3):
     """
@@ -86,13 +83,12 @@ def expand_options(df):
     combined = top relevant sentences + question (x3) + option (x3)
     Repeating question/option gives TF-IDF more signal on the important tokens.
     """
-=======
+
 def expand_options(df):
     article_clean  = df['article'].apply(clean).reset_index(drop=True)
     question_clean = df['question'].apply(clean).reset_index(drop=True)
     answer_series  = df['answer'].reset_index(drop=True)
 
->>>>>>> 8c0ffb2b31a2d9cc814a1ec130107c39e5c5f6b2
     dfs = []
 
     # Pre-clean columns once (avoid repeating .apply per option)
@@ -105,7 +101,7 @@ def expand_options(df):
     opt_map   = {'A': A_clean, 'B': B_clean, 'C': C_clean, 'D': D_clean}
 
     for option in ['A', 'B', 'C', 'D']:
-<<<<<<< HEAD
+
         opt_clean = opt_map[option]
 
         # Build query = question + option for sentence scoring
@@ -154,7 +150,7 @@ def expand_options(df):
           .reset_index(drop=True)
     )
 
->>>>>>> 8c0ffb2b31a2d9cc814a1ec130107c39e5c5f6b2
+
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────

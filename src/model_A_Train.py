@@ -1,37 +1,35 @@
 """
 model_A_Train.py — Model A: Answer Verification (Traditional ML)
 ================================================================
-NUCES AL2002 Spring 2026  |  Final Version (Updated)
+NUCES AL2002 Spring 2026  |  Final Version
 
-MEMORY FIXES (vs previous version)
-------------------------------------
-1.  Word TF-IDF  : max_features 25000 → 10000, dtype=np.float32
-2.  Char TF-IDF  : replaced TfidfVectorizer with HashingVectorizer
-      (no vocabulary dict in RAM) + Normalizer pipeline.
-      n_features=2**13 (~8k buckets), ngram_range=(3,4).
-3.  hstack dtype : all sparse matrices are float32, halving RAM vs float64.
+WHAT THIS FILE DOES
+-------------------
+1.  Loads option-level expanded RACE CSVs (4 rows per question)
+2.  Vectorises with TF-IDF (25k features, trigrams) on the
+    pre-built "combined" column from preprocessing.py
+3.  Adds cosine-similarity + 8 rich lexical features (dense)
+4.  Trains: Logistic Regression, SVM, Complement Naive Bayes,
+            Random Forest, XGBoost (all with class balancing)
+5.  Weighted softmax ensemble
+6.  K-Means (unsupervised) + Label Spreading (semi-supervised)
+7.  Reports row-level AND answer-level accuracy per model
+8.  Saves all artefacts to models/model_a/traditional/
 
-CHANGES FROM PREVIOUS VERSION (functional)
-------------------------------
-1.  build_combined()  — smarter "combined" column:
-      - Extracts the top-3 article sentences most lexically similar
-        to the option (instead of using the full article blindly).
-      - Option tokens appear 6× (up from 4×) so TF-IDF can
-        actually differentiate between the 4 option rows.
-2.  build_lexical_features()  — 12 features (was 8):
-      + f8  max Jaccard of option against any single article sentence
-      + f9  option / question token overlap (relevance signal)
-      + f10 proper-noun / capitalised-word match in article
-      + f11 article length (normalised difficulty proxy)
-3.  Ensemble weights  — manual weights (LR 0.35, SVM 0.25, …)
-      instead of proportional-to-accuracy weighting.
+ANSWER-LEVEL ACCURACY EXPLAINED
+---------------------------------
+  The dataset has 4 option rows per question (A/B/C/D).
+  Answer-level = the model picks the option with the highest
+  probability score — correct if that option has label=1.
+  Random baseline = 25.0% (1 in 4 chance).
 
 BENCHMARK CONTEXT (for report)
 -------------------------------
   Random baseline          : 25.0%
-  This model (classical ML): ~40-46%  (target after updates)
+  This model (classical ML): ~38-45%
   BERT-base (Lai 2017)     : 72.0%
   BERT-large               : 87.4%
+  Gap is discussed as a limitation of classical ML.
 
 Run:
     python src/model_A_Train.py
@@ -43,7 +41,7 @@ import pandas as pd
 
 warnings.filterwarnings("ignore")
 
-from sklearn.feature_extraction.text import TfidfVectorizer, HashingVectorizer
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model            import LogisticRegression, SGDClassifier
 from sklearn.naive_bayes             import ComplementNB
 from sklearn.ensemble                import RandomForestClassifier
@@ -54,8 +52,6 @@ from sklearn.metrics                 import (accuracy_score, f1_score,
                                              confusion_matrix,
                                              silhouette_score)
 from sklearn.utils.class_weight      import compute_class_weight
-from sklearn.preprocessing           import Normalizer
-from sklearn.pipeline                import make_pipeline
 from scipy.sparse                    import hstack, csr_matrix
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,7 +68,7 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# LOW-LEVEL HELPERS
+# UTILITIES  (also used by inference / UI)
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _clean(text: str) -> str:
@@ -101,75 +97,22 @@ def _exact_match(article: str, option: str) -> int:
     return 0
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# ① IMPROVED COMBINED COLUMN BUILDER
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _top_sentences(article: str, option: str, k: int = 3) -> str:
-    """Return the k article sentences with the highest token overlap with option."""
-    sentences = [s.strip() for s in re.split(r'[.!?]', article) if len(s.strip()) > 10]
-    if not sentences:
-        return article[:300]
-    scored = sorted(sentences,
-                    key=lambda s: _jaccard(s, option),
-                    reverse=True)
-    return " ".join(scored[:k])
-
-
-def build_combined(row: pd.Series) -> str:
-    """
-    Build the text fed to TF-IDF for one option row.
-
-    Formula:
-        top_sentences(article, option) × 1   — relevant context (distinct per option)
-        + question                    × 4   — question emphasis
-        + option                      × 6   — heavy option emphasis (key differentiator)
-    """
-    art  = _clean(str(row.get("article",      "")))
-    q    = _clean(str(row.get("question",     "")))
-    opt  = _clean(str(row.get("option_text",  "")))
-
-    top_sents = _clean(_top_sentences(art, opt, k=3))
-
-    return f"{top_sents} {' '.join([q]*4)} {' '.join([opt]*6)}"
-
-
-def rebuild_combined_column(df: pd.DataFrame) -> pd.Series:
-    """Apply build_combined row-wise (with a progress counter for large sets)."""
-    n = len(df)
-    print(f"    Rebuilding 'combined' for {n:,} rows...", end="", flush=True)
-    result = df.apply(build_combined, axis=1)
-    print(" done.")
-    return result
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ② EXTENDED LEXICAL FEATURES  (12 features)
-# ══════════════════════════════════════════════════════════════════════════════
-
 def build_lexical_features(df: pd.DataFrame) -> np.ndarray:
     """
-    12 handcrafted features per option row.
-
-    0  Jaccard(question, option)
-    1  Jaccard(article[:500], option)
-    2  Token coverage of option tokens in article
-    3  Exact 2-gram phrase match (article contains option bigram)
-    4  Option character length  (normalised / 200)
-    5  Option word count        (normalised / 20)
-    6  Option label position    A=0.0  B=0.33  C=0.67  D=1.0
-    7  Is question a Wh-question?
-    8  Max Jaccard of option against ANY single article sentence
-    9  Option/question token overlap
-    10 Proper-noun / capitalised-word match rate in article
-    11 Article length normalised by 500
+    8 handcrafted features per option row:
+      0  Jaccard(question, option)
+      1  Jaccard(article[:500], option)
+      2  Token coverage of option tokens in article
+      3  Exact 2-gram phrase match (article contains option bigram)
+      4  Option character length  (normalised)
+      5  Option word count        (normalised)
+      6  Option label position    A=0.0  B=0.33  C=0.67  D=1.0
+      7  Is question a Wh-question?
     """
-    art     = df["article"].fillna("").apply(_clean)
-    q       = df["question"].fillna("").apply(_clean)
-    opt     = df["option_text"].fillna("").apply(_clean)
-    art_raw = df["article"].fillna("").astype(str)
-    opt_raw = df["option_text"].fillna("").astype(str)
-    n       = len(df)
+    art = df["article"].fillna("").apply(_clean)
+    q   = df["question"].fillna("").apply(_clean)
+    opt = df["option_text"].fillna("").apply(_clean)
+    n   = len(df)
 
     f0 = np.array([_jaccard(q.iloc[i], opt.iloc[i])          for i in range(n)])
     f1 = np.array([_jaccard(art.iloc[i][:500], opt.iloc[i])  for i in range(n)])
@@ -183,50 +126,18 @@ def build_lexical_features(df: pd.DataFrame) -> np.ndarray:
     wh = {"what", "who", "where", "when", "why", "how", "which"}
     f7 = np.array([float(bool(wh & set(q.iloc[i].split()))) for i in range(n)])
 
-    def _max_sent_jaccard(art_text: str, opt_text: str) -> float:
-        sents = [s.strip() for s in re.split(r'[.!?]', art_text)
-                 if len(s.strip()) > 5]
-        if not sents:
-            return 0.0
-        return max(_jaccard(s, opt_text) for s in sents)
+    return np.column_stack([f0,f1,f2,f3,f4,f5,f6,f7]).astype(np.float32)
 
-    f8 = np.array([_max_sent_jaccard(art.iloc[i], opt.iloc[i]) for i in range(n)])
-
-    _STOP = {"what", "is", "the", "a", "an", "of", "in", "to",
-             "and", "or", "was", "were", "are", "be", "by", "at"}
-
-    def _q_opt_overlap(q_text: str, opt_text: str) -> float:
-        q_tok   = set(q_text.split()) - _STOP
-        opt_tok = set(opt_text.split())
-        return len(q_tok & opt_tok) / (len(q_tok) + 1e-9)
-
-    f9 = np.array([_q_opt_overlap(q.iloc[i], opt.iloc[i]) for i in range(n)])
-
-    def _proper_noun_match(art_text_raw: str, opt_text_raw: str) -> float:
-        cap_words = [w.lower() for w in opt_text_raw.split()
-                     if w and w[0].isupper() and len(w) > 1]
-        if not cap_words:
-            return 0.0
-        art_lower = art_text_raw.lower()
-        return sum(1 for w in cap_words if w in art_lower) / len(cap_words)
-
-    f10 = np.array([_proper_noun_match(art_raw.iloc[i], opt_raw.iloc[i])
-                    for i in range(n)])
-
-    f11 = (df["article"].str.split().str.len() / 500.0).fillna(0).values
-
-    return np.column_stack(
-        [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11]
-    ).astype(np.float32)
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# ANSWER-LEVEL ACCURACY
-# ══════════════════════════════════════════════════════════════════════════════
 
 def answer_level_accuracy(df: pd.DataFrame,
                           probs: np.ndarray,
                           label: str = "model") -> float:
+    """
+    Groups rows by (article[:200] + question) — the unique question key.
+    Applies softmax normalisation within each group, then picks the option
+    with the highest normalised probability.
+    Returns the fraction of questions where the picked option has label=1.
+    """
     grp_key = (
         df["article"].str[:200].str.strip() + "|||" +
         df["question"].str.strip()
@@ -238,10 +149,12 @@ def answer_level_accuracy(df: pd.DataFrame,
         "prob":  np.array(probs, dtype=np.float64),
     })
 
+    # Keep only complete 4-option groups
     sizes = res.groupby("grp").size()
     valid = set(sizes[sizes == 4].index)
     res   = res[res["grp"].isin(valid)].copy().reset_index(drop=True)
 
+    # Softmax per group so probabilities sum to 1 within each question
     prob_norm = np.zeros(len(res))
     for g in valid:
         mask = (res["grp"] == g).values
@@ -283,11 +196,12 @@ def predict_answer(article: str,
 
     rows, labels = [], []
     for lbl, opt_text in options.items():
-        combined = build_combined(pd.Series({
-            "article":      article,
-            "question":     question,
-            "option_text":  opt_text,
-        }))
+        # Replicate the same "combined" format as preprocessing.py
+        combined = (train["combined"].iloc[0]   # column exists, just reuse format
+                    if False else
+                    _clean(article) + " " +
+                    (_clean(question) + " ") * 3 +
+                    (_clean(opt_text) + " ") * 4)
         rows.append(combined)
         labels.append(lbl)
 
@@ -304,7 +218,7 @@ def predict_answer(article: str,
 if __name__ == "__main__":
 
     print("=" * 62)
-    print("  Model A — NUCES AI Project 2026  (Updated)")
+    print("  Model A — NUCES AI Project 2026  (Final)")
     print("=" * 62)
 
     # ── 1. Load Data ──────────────────────────────────────────────────────────
@@ -312,7 +226,7 @@ if __name__ == "__main__":
     train = pd.read_csv(os.path.join(DATA_DIR, "train_expanded.csv"))
     val   = pd.read_csv(os.path.join(DATA_DIR, "val_expanded.csv"))
 
-    for col in ["article", "question", "option_text", "option_label"]:
+    for col in ["combined", "article", "question", "option_text", "option_label"]:
         for df in (train, val):
             df[col] = df[col].fillna("").astype(str)
 
@@ -322,77 +236,31 @@ if __name__ == "__main__":
     print(f"  Train : {len(train):,} rows  | label mean: {y_train.mean():.3f}")
     print(f"  Val   : {len(val):,}   rows  | label mean: {y_val.mean():.3f}")
 
-    # ── 2. Rebuild "combined" column ──────────────────────────────────────────
-    print("\n[2] Building improved 'combined' column...")
-    t0 = time.time()
-    train["combined"] = rebuild_combined_column(train)
-    val["combined"]   = rebuild_combined_column(val)
-    print(f"  Done ({time.time()-t0:.1f}s)")
-    print(f"  Sample (train[0]): {train['combined'].iloc[0][:120]}...")
-
-    # ── 3. TF-IDF vectorisation ───────────────────────────────────────────────
-    # FIX: max_features reduced 25000→10000; dtype=float32 halves RAM usage.
-    # FIX: char TF-IDF replaced with HashingVectorizer — no vocabulary dict
-    #      is ever built in RAM, eliminating the MemoryError at fit_transform.
-    print("\n[3] TF-IDF vectorisation (word + char)...")
+    # ── 2. TF-IDF on the pre-built combined column ────────────────────────────
+    # preprocessing.py already built: context_top3 + question*3 + option*4
+    # We just vectorise it here — no need to rebuild.
+    print("\n[2] TF-IDF vectorisation...")
     t0 = time.time()
 
-    # ③a — Word n-gram TF-IDF
     tfidf = TfidfVectorizer(
-        max_features  = 10000,        # FIX: was 25000; reduced to stay in RAM
+        max_features  = 25000,
         stop_words    = "english",
-        ngram_range   = (1, 3),
+        ngram_range   = (1, 3),       # unigrams + bigrams + trigrams
         min_df        = 2,
         max_df        = 0.95,
-        sublinear_tf  = True,
+        sublinear_tf  = True,          # log(1 + tf) dampens very frequent terms
         norm          = "l2",
-        dtype         = np.float32,   # FIX: was float64; halves sparse matrix RAM
         token_pattern = r"(?u)\b\w\w+\b",
     )
     X_train_tfidf = tfidf.fit_transform(train["combined"])
     X_val_tfidf   = tfidf.transform(val["combined"])
-    print(f"  Word TF-IDF shape : {X_train_tfidf.shape}")
+    print(f"  Shape: {X_train_tfidf.shape}  ({time.time()-t0:.1f}s)")
 
-    # ③b — Character n-gram via HashingVectorizer + L2 normalisation (FIX)
-    #
-    #   WHY HashingVectorizer?
-    #   TfidfVectorizer builds a vocabulary dict: on 281k rows of char 3-4grams
-    #   that dict alone can exceed available RAM before the matrix is even
-    #   allocated.  HashingVectorizer maps each n-gram to a fixed bucket via
-    #   MurmurHash — no dict, constant memory regardless of corpus size.
-    #   The tradeoff is hash collisions (~negligible at 8192 buckets) and
-    #   the inability to do IDF weighting (we compensate with L2 normalisation).
-    #
-    char_hash_pipe = make_pipeline(
-        HashingVectorizer(
-            analyzer       = "char_wb",    # word-boundary padding
-            ngram_range    = (3, 4),
-            n_features     = 2 ** 13,      # 8192 buckets — memory safe
-            norm           = None,         # we normalise in the next step
-            alternate_sign = False,        # keep all values non-negative for NB
-            dtype          = np.float32,   # FIX: float32 throughout
-        ),
-        Normalizer(norm="l2"),
-    )
-    X_train_char = char_hash_pipe.fit_transform(train["combined"])
-    X_val_char   = char_hash_pipe.transform(val["combined"])
-    print(f"  Char hash shape   : {X_train_char.shape}  ({time.time()-t0:.1f}s)")
-
-    # Cosine-similarity vectorisers
-    artq_vec = TfidfVectorizer(
-        max_features = 10000,
-        stop_words   = "english",
-        min_df       = 2,
-        sublinear_tf = True,
-        dtype        = np.float32,    # FIX: float32
-    )
-    opt_vec = TfidfVectorizer(
-        max_features = 10000,
-        stop_words   = "english",
-        min_df       = 2,
-        sublinear_tf = True,
-        dtype        = np.float32,    # FIX: float32
-    )
+    # Separate vectorisers for cosine similarity feature
+    artq_vec = TfidfVectorizer(max_features=10000, stop_words="english",
+                               min_df=2, sublinear_tf=True)
+    opt_vec  = TfidfVectorizer(max_features=10000, stop_words="english",
+                               min_df=2, sublinear_tf=True)
     artq_vec.fit((train["article"] + " " + train["question"]).tolist())
     opt_vec.fit(train["option_text"].tolist())
 
@@ -404,38 +272,38 @@ if __name__ == "__main__":
         op_n  = opt.multiply(1.0 / (np.sqrt(opt.power(2).sum(axis=1)) + 1e-9))
         return np.array(aq_n.multiply(op_n).sum(axis=1)).flatten().reshape(-1, 1)
 
-    # ── 4. Lexical + Cosine Features ──────────────────────────────────────────
-    print("\n[4] Building cosine + lexical features (12 features)...")
+    # ── 3. Lexical + Cosine Features ─────────────────────────────────────────
+    print("\n[3] Building cosine + lexical features...")
     t0 = time.time()
 
     cos_train = cosine_sim_col(train)
     cos_val   = cosine_sim_col(val)
-    lex_train = build_lexical_features(train)   # 12 cols, float32
+    lex_train = build_lexical_features(train)
     lex_val   = build_lexical_features(val)
 
-    dense_train = np.hstack([cos_train, lex_train]).astype(np.float32)
-    dense_val   = np.hstack([cos_val,   lex_val]).astype(np.float32)
+    # Dense matrix = cosine (1 col) + lexical (8 cols) = 9 cols
+    dense_train = np.hstack([cos_train, lex_train])
+    dense_val   = np.hstack([cos_val,   lex_val])
 
-    # Full sparse matrix: word TF-IDF | char hash | dense features (all float32)
-    X_train = hstack([X_train_tfidf, X_train_char, csr_matrix(dense_train)],
-                     format="csr", dtype=np.float32)
-    X_val   = hstack([X_val_tfidf,   X_val_char,   csr_matrix(dense_val)],
-                     format="csr", dtype=np.float32)
+    # Full sparse matrix for LR / SVM / NB
+    X_train = hstack([X_train_tfidf, csr_matrix(dense_train)])
+    X_val   = hstack([X_val_tfidf,   csr_matrix(dense_val)])
     print(f"  Dense shape  : {dense_train.shape}")
     print(f"  Sparse shape : {X_train.shape}  ({time.time()-t0:.1f}s)")
 
-    # ── 5. Class Weights ──────────────────────────────────────────────────────
+    # ── 4. Class Weights ──────────────────────────────────────────────────────
     cw_arr = compute_class_weight("balanced",
                                   classes=np.array([0, 1]), y=y_train)
     cw = {0: float(cw_arr[0]), 1: float(cw_arr[1])}
-    print(f"\n[5] Class weights: {cw}")
+    print(f"\n[4] Class weights: {cw}")
     print(f"     0 (incorrect): {(y_train==0).sum():,}  "
           f"1 (correct): {(y_train==1).sum():,}")
 
     results = {}
 
-    # ── 6a. Logistic Regression ───────────────────────────────────────────────
-    print("\n[6a] Logistic Regression — C sweep {0.5, 1, 2, 5} ...")
+    # ── 5a. Logistic Regression ───────────────────────────────────────────────
+    # C-sweep: pick the C value that maximises answer-level accuracy on val.
+    print("\n[5a] Logistic Regression — C sweep {0.5, 1, 2, 5} ...")
     best_lr, best_lr_ans, best_C = None, 0.0, 1.0
 
     for C in [0.5, 1.0, 2.0, 5.0]:
@@ -470,8 +338,8 @@ if __name__ == "__main__":
           target_names=["incorrect", "correct"], zero_division=0))
     print("  Confusion Matrix:\n", confusion_matrix(y_val, lr_preds))
 
-    # ── 6b. SVM (SGDClassifier — modified_huber gives predict_proba) ─────────
-    print("\n[6b] SVM (SGDClassifier, modified_huber)...")
+    # ── 5b. SVM (SGDClassifier — modified_huber gives predict_proba) ─────────
+    print("\n[5b] SVM (SGDClassifier, modified_huber)...")
     t0  = time.time()
     svm = SGDClassifier(
         loss         = "modified_huber",
@@ -496,19 +364,13 @@ if __name__ == "__main__":
           target_names=["incorrect", "correct"], zero_division=0))
     print("  Confusion Matrix:\n", confusion_matrix(y_val, svm_preds))
 
-    # ── 6c. Complement Naive Bayes ────────────────────────────────────────────
-    # NOTE: HashingVectorizer uses alternate_sign=False so values are
-    # non-negative — safe to feed directly to ComplementNB.
-    print("\n[6c] Complement Naive Bayes...")
-    t0  = time.time()
-    X_train_nb = hstack([X_train_tfidf, X_train_char], format="csr",
-                        dtype=np.float32)
-    X_val_nb   = hstack([X_val_tfidf,   X_val_char],   format="csr",
-                        dtype=np.float32)
-    nb         = ComplementNB(alpha=0.3)
-    nb.fit(X_train_nb, y_train)
-    nb_preds = nb.predict(X_val_nb)
-    nb_probs = nb.predict_proba(X_val_nb)[:, 1]
+    # ── 5c. Complement Naive Bayes (TF-IDF only — NB needs non-negative) ─────
+    print("\n[5c] Complement Naive Bayes...")
+    t0    = time.time()
+    nb    = ComplementNB(alpha=0.3)
+    nb.fit(X_train_tfidf, y_train)
+    nb_preds = nb.predict(X_val_tfidf)
+    nb_probs = nb.predict_proba(X_val_tfidf)[:, 1]
     nb_ans   = answer_level_accuracy(val, nb_probs, label="NB")
     results["NB"] = dict(
         acc=accuracy_score(y_val, nb_preds),
@@ -521,8 +383,8 @@ if __name__ == "__main__":
           target_names=["incorrect", "correct"], zero_division=0))
     print("  Confusion Matrix:\n", confusion_matrix(y_val, nb_preds))
 
-    # ── 6d. Random Forest (dense features) ───────────────────────────────────
-    print("\n[6d] Random Forest (dense features, 13 cols)...")
+    # ── 5d. Random Forest (dense features only — RF is slow on 25k sparse) ───
+    print("\n[5d] Random Forest (dense features, 9 cols)...")
     t0 = time.time()
     rf = RandomForestClassifier(
         n_estimators = 300,
@@ -546,8 +408,8 @@ if __name__ == "__main__":
           target_names=["incorrect", "correct"], zero_division=0))
     print("  Confusion Matrix:\n", confusion_matrix(y_val, rf_preds))
 
-    # ── 6e. XGBoost (dense features) ─────────────────────────────────────────
-    print("\n[6e] XGBoost (dense features, 13 cols)...")
+    # ── 5e. XGBoost (dense features — fast, ~1 min) ───────────────────────────
+    print("\n[5e] XGBoost (dense features, 9 cols)...")
     try:
         from xgboost import XGBClassifier
         t0  = time.time()
@@ -586,29 +448,25 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"  XGBoost error: {e}")
 
-    # ── 7. Weighted Softmax Ensemble ──────────────────────────────────────────
-    print("\n[7] Weighted softmax ensemble (manual weights)...")
-    MANUAL_WEIGHTS = {"LR": 0.35, "SVM": 0.25, "NB": 0.10, "RF": 0.15, "XGB": 0.15}
-
-    active_models = {n: results[n] for n in results}
-    available_w   = {n: MANUAL_WEIGHTS.get(n, 0.10) for n in active_models}
-    total_w       = sum(available_w.values())
-
+    # ── 6. Weighted Softmax Ensemble ──────────────────────────────────────────
+    # Weight each model by its answer-level accuracy so better models
+    # contribute more to the final probability.
+    print("\n[6] Weighted softmax ensemble...")
+    total_w   = sum(r["ans_acc"] for r in results.values())
     ens_probs = sum(
-        active_models[n]["probs"] * (available_w[n] / total_w)
-        for n in active_models
+        results[n]["probs"] * (results[n]["ans_acc"] / total_w)
+        for n in results
     )
     ens_preds   = (ens_probs >= 0.5).astype(int)
     ens_row_acc = accuracy_score(y_val, ens_preds)
     ens_f1      = f1_score(y_val, ens_preds, average="macro")
     ens_ans_acc = answer_level_accuracy(val, ens_probs, label="Ensemble")
-    print(f"  Weights used: { {n: f'{available_w[n]/total_w:.2f}' for n in available_w} }")
     print(f"  row-acc={ens_row_acc:.4f}  macro-f1={ens_f1:.4f}  "
           f"ans-acc={ens_ans_acc:.4f}")
     print("  Confusion Matrix:\n", confusion_matrix(y_val, ens_preds))
 
-    # ── 8. K-Means Clustering (unsupervised) ──────────────────────────────────
-    print("\n[8] K-Means Clustering (unsupervised)...")
+    # ── 7. K-Means Clustering (unsupervised — rubric §4.2.2) ─────────────────
+    print("\n[7] K-Means Clustering (unsupervised)...")
     SAMPLE = min(15000, len(dense_train))
     idx_s  = np.random.RandomState(RANDOM_STATE).choice(
                  len(dense_train), SAMPLE, replace=False)
@@ -622,22 +480,23 @@ if __name__ == "__main__":
     def cluster_purity(y_true, y_pred):
         purity = 0
         for c in np.unique(y_pred):
-            mask   = y_pred == c
-            _, cnt = np.unique(y_true[mask], return_counts=True)
-            purity += cnt.max()
+            mask = y_pred == c
+            _, counts = np.unique(y_true[mask], return_counts=True)
+            purity += counts.max()
         return purity / len(y_true)
 
     purity = cluster_purity(yc, km.labels_)
     print(f"  Done ({time.time()-t0:.1f}s) | "
           f"Silhouette: {sil:.4f} | Purity: {purity:.4f}")
 
-    # ── 9. Label Spreading (semi-supervised) ──────────────────────────────────
-    print("\n[9] Label Spreading (semi-supervised)...")
+    # ── 8. Label Spreading (semi-supervised — rubric §4.2.2) ─────────────────
+    print("\n[8] Label Spreading (semi-supervised)...")
     SEMI = min(4000, len(dense_train))
     idx2 = np.random.RandomState(RANDOM_STATE + 1).choice(
                len(dense_train), SEMI, replace=False)
     Xs, ys_true = dense_train[idx2], y_train[idx2]
     ys = ys_true.copy()
+    # Mask 90% of labels as unknown (-1); propagate from 10% known labels
     ys[np.random.RandomState(RANDOM_STATE + 2).rand(SEMI) > 0.10] = -1
     t0 = time.time()
     ls = LabelSpreading(kernel="knn", n_neighbors=7,
@@ -650,7 +509,7 @@ if __name__ == "__main__":
     print(f"  Done ({time.time()-t0:.1f}s) | "
           f"Acc: {ls_acc:.4f} | Macro-F1: {ls_f1:.4f}")
 
-    # ── 10. Final Summary ─────────────────────────────────────────────────────
+    # ── 9. Final Summary ──────────────────────────────────────────────────────
     print("\n" + "=" * 62)
     print("  FINAL SUMMARY — Validation Set")
     print("=" * 62)
@@ -662,7 +521,7 @@ if __name__ == "__main__":
     print(f"  {'Ensemble':<12} {ens_row_acc:>8.4f} {ens_f1:>10.4f} "
           f"{ens_ans_acc:>10.4f}")
 
-    print(f"\n  Unsupervised    — K-Means     : "
+    print(f"\n  Unsupervised   — K-Means      : "
           f"Silhouette={sil:.4f}  Purity={purity:.4f}")
     print(f"  Semi-Supervised — LabelSpread : "
           f"Acc={ls_acc:.4f}  F1={ls_f1:.4f}")
@@ -680,19 +539,18 @@ if __name__ == "__main__":
           f"{(0.874 - ens_ans_acc)*100:.1f} percentage points")
     print(f"  -> Gap is expected and discussed as a project limitation.")
 
-    # ── 11. Save Artefacts ────────────────────────────────────────────────────
-    print("\n[11] Saving artefacts...")
-    joblib.dump(tfidf,          os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"))
-    joblib.dump(char_hash_pipe, os.path.join(MODEL_DIR, "char_hash_pipe.pkl"))
-    joblib.dump(artq_vec,       os.path.join(MODEL_DIR, "artq_vectorizer.pkl"))
-    joblib.dump(opt_vec,        os.path.join(MODEL_DIR, "opt_vectorizer.pkl"))
-    joblib.dump(lr,             os.path.join(MODEL_DIR, "lr_classifier.pkl"))
-    joblib.dump(svm,            os.path.join(MODEL_DIR, "svm_classifier.pkl"))
-    joblib.dump(nb,             os.path.join(MODEL_DIR, "nb_classifier.pkl"))
-    joblib.dump(rf,             os.path.join(MODEL_DIR, "rf_classifier.pkl"))
-    joblib.dump(km,             os.path.join(MODEL_DIR, "kmeans.pkl"))
+    # ── 10. Save Artefacts ────────────────────────────────────────────────────
+    print("\n[10] Saving artefacts...")
+    joblib.dump(tfidf,    os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"))
+    joblib.dump(artq_vec, os.path.join(MODEL_DIR, "artq_vectorizer.pkl"))
+    joblib.dump(opt_vec,  os.path.join(MODEL_DIR, "opt_vectorizer.pkl"))
+    joblib.dump(lr,       os.path.join(MODEL_DIR, "lr_classifier.pkl"))
+    joblib.dump(svm,      os.path.join(MODEL_DIR, "svm_classifier.pkl"))
+    joblib.dump(nb,       os.path.join(MODEL_DIR, "nb_classifier.pkl"))
+    joblib.dump(rf,       os.path.join(MODEL_DIR, "rf_classifier.pkl"))
+    joblib.dump(km,       os.path.join(MODEL_DIR, "kmeans.pkl"))
     if "XGB" in results:
-        joblib.dump(xgb,        os.path.join(MODEL_DIR, "xgb_classifier.pkl"))
+        joblib.dump(xgb,  os.path.join(MODEL_DIR, "xgb_classifier.pkl"))
 
     # Predictions CSV for report / dashboard
     val_out = val[["article", "question", "option_label", "label"]].copy()
