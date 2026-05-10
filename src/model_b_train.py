@@ -537,6 +537,7 @@ for _, row in sample5.iterrows():
     print(f"  Hint 3 (explicit): {hints[2][:100]}")
 
 
+<<<<<<< HEAD
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. SUMMARY
 # ─────────────────────────────────────────────────────────────────────────────
@@ -556,6 +557,13 @@ print(f"  Recall     : {hlr_rec:.4f}")
 print(f"  F1         : {hlr_f1:.4f}")
 print(f"  R² Score   : {r2:.4f}")
 print(f"  Precision@3: {pak:.4f}")
+=======
+
+    return {
+        "distractors": select_distractors(article, question, correct_answer, n=n_distractors, clf=models["dist_rf"]),
+        "hints": generate_hints(article, question, correct_answer, clf=models["hint_gb"]),
+    }
+>>>>>>> 17535284aa44486355914373d2425efba19ff115
 
 
 # ─────────────────────────────────────────────────────────────────────────────
