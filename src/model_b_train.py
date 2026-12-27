@@ -8,7 +8,7 @@ WHAT THIS FILE DOES
 Part 1 — Distractor Generation
   - Extracts candidate words/phrases from each article
   - Labels: actual RACE wrong options = positive (good distractor)
-             random article words      = negative (bad distractor)
+             unrelated passage phrases = negative (bad distractor)
   - Features per candidate: TF-IDF cosine sim to answer, character
     overlap, token coverage, passage frequency, length, answer sim
   - Trains Logistic Regression + Random Forest ranker
@@ -30,22 +30,19 @@ Run:
 import os, sys, re, time, joblib
 import numpy as np
 import pandas as pd
-from collections import Counter
 
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (accuracy_score, f1_score, precision_score,
                              recall_score, classification_report,
                              confusion_matrix, r2_score)
 from sklearn.utils.class_weight import compute_class_weight
-from sklearn.model_selection import cross_val_score
-from scipy.sparse import csr_matrix
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-from dataLoader import BASE_DIR
+from dataLoader import BASE_DIR, load_data
+from processing import clean, split_sentences
 
 RANDOM_STATE = 42
 np.random.seed(RANDOM_STATE)
@@ -69,14 +66,6 @@ STOPWORDS = {
 # HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
 
-def clean(text):
-    if not isinstance(text, str):
-        return ""
-    text = text.lower()
-    text = re.sub(r'[^\w\s]', ' ', text)
-    return re.sub(r'\s+', ' ', text).strip()
-
-
 def jaccard(a, b):
     sa, sb = set(str(a).split()), set(str(b).split())
     return len(sa & sb) / (len(sa | sb) + 1e-9)
@@ -98,443 +87,421 @@ def token_coverage(source, target):
     return len(t_words & set(source.split())) / len(t_words)
 
 
-def split_sentences(text):
-    sents = re.split(r'(?<=[.!?])\s+', text)
-    return [s.strip() for s in sents if len(s.strip()) > 10]
+def extract_candidates(article, answer):
+    """
+    Words and short phrases from the passage that could stand in for the answer.
+    They have about as many words as the answer, never cross a sentence end and
+    never start or end with a stopword.
+    """
+    ans_words = set(clean(answer).split())
+    size      = min(max(len(ans_words), 1), 5)
+    banned    = ans_words - STOPWORDS or ans_words
 
-
-def extract_content_words(text, min_len=3):
-    """Extract non-stopword tokens of at least min_len characters."""
-    words = re.findall(r'\b[a-z]{%d,}\b' % min_len, text.lower())
-    return [w for w in words if w not in STOPWORDS]
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 1. LOAD DATA
-# ─────────────────────────────────────────────────────────────────────────────
-print("=" * 60)
-print("  Model B Training — Distractor & Hint Generator")
-print("=" * 60)
-print("\n[1] Loading data...")
-
-from dataLoader import load_data
-train_raw, val_raw, test_raw = load_data()
-
-for df in (train_raw, val_raw, test_raw):
-    for col in ['article', 'question', 'A', 'B', 'C', 'D', 'answer']:
-        df[col] = df[col].fillna("").astype(str)
-
-print(f"  Train : {len(train_raw):,} questions")
-print(f"  Val   : {len(val_raw):,} questions")
+    found = {}
+    for sentence in split_sentences(article):
+        words = clean(sentence).split()
+        for n in range(max(1, size - 1), size + 2):
+            for i in range(len(words) - n + 1):
+                gram = words[i:i + n]
+                if gram[0] in STOPWORDS or gram[-1] in STOPWORDS:
+                    continue
+                if len(gram[0]) < 3 or len(gram[-1]) < 3 or banned & set(gram):
+                    continue
+                found[' '.join(gram)] = None
+    return list(found)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2. BUILD DISTRACTOR TRAINING DATA
+# DISTRACTORS
 # ─────────────────────────────────────────────────────────────────────────────
-print("\n[2] Building distractor training dataset...")
 
 def build_distractor_dataset(df, n_neg_per_pos=2, sample_size=None):
+    """RACE wrong options are positives, unrelated passage phrases negatives."""
     if sample_size:
         df = df.sample(min(sample_size, len(df)), random_state=RANDOM_STATE)
 
-    rows = []
+    rng, rows = np.random.RandomState(RANDOM_STATE), []
     for _, row in df.iterrows():
-        art    = clean(row['article'])
-        q      = clean(row['question'])
-        ans    = clean(row[row['answer']])
-        opts   = {o: clean(row[o]) for o in ['A','B','C','D']}
-        wrong  = [v for k, v in opts.items() if k != row['answer']]
+        opts  = {o: clean(row[o]) for o in ['A', 'B', 'C', 'D']}
+        ans   = opts[row['answer']]
+        wrong = [v for k, v in opts.items() if k != row['answer'] and v]
+        base  = {'article': clean(row['article']), 'question': clean(row['question']),
+                 'answer_text': ans}
 
-        for dist in wrong:
-            if dist.strip():
-                rows.append({
-                    'article': art, 'question': q,
-                    'answer_text': ans, 'candidate': dist, 'label': 1
-                })
+        rows += [{**base, 'candidate': dist, 'label': 1} for dist in wrong]
 
-        content_words = extract_content_words(art)
-        all_opt_words = set(' '.join(opts.values()).split())
-        candidates_neg = [w for w in set(content_words)
-                          if w not in all_opt_words and len(w) > 4]
-        np.random.shuffle(candidates_neg)
-        for cand in candidates_neg[:len(wrong) * n_neg_per_pos]:
-            rows.append({
-                'article': art, 'question': q,
-                'answer_text': ans, 'candidate': cand, 'label': 0
-            })
+        option_words = set(' '.join(opts.values()).split()) - STOPWORDS
+        negatives = [c for c in extract_candidates(row['article'], ans)
+                     if not option_words & set(c.split())]
+        rng.shuffle(negatives)
+        rows += [{**base, 'candidate': cand, 'label': 0}
+                 for cand in negatives[:len(wrong) * n_neg_per_pos]]
 
     return pd.DataFrame(rows)
 
 
-t0 = time.time()
-dist_train = build_distractor_dataset(train_raw, sample_size=15000)
-dist_val   = build_distractor_dataset(val_raw,   sample_size=2000)
-print(f"  Train samples : {len(dist_train):,}  |  label mean: {dist_train['label'].mean():.3f}")
-print(f"  Val   samples : {len(dist_val):,}  ({time.time()-t0:.1f}s)")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. DISTRACTOR FEATURES
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[3] Engineering distractor features...")
-
 def distractor_features(df):
-    f1 = df.apply(lambda r: jaccard(r['candidate'], r['answer_text']), axis=1)
-    f2 = df.apply(lambda r: char_overlap(r['candidate'], r['answer_text']), axis=1)
-    f3 = df.apply(lambda r: token_coverage(r['article'], r['candidate']), axis=1)
-    f4 = df.apply(lambda r: token_coverage(r['question'], r['candidate']), axis=1)
-    f5 = df['candidate'].str.len() / 50.0
-    f6 = df['candidate'].str.split().str.len() / 10.0
-    f7 = df.apply(lambda r: jaccard(r['candidate'], r['question']), axis=1)
-    f8 = 1.0 - f1
+    """8 features per candidate; the README lists them in this order."""
+    rows = []
+    for r in df.itertuples(index=False):
+        ans_jaccard = jaccard(r.candidate, r.answer_text)
+        rows.append([
+            ans_jaccard,
+            char_overlap(r.candidate, r.answer_text),
+            token_coverage(r.article, r.candidate),
+            token_coverage(r.question, r.candidate),
+            len(r.candidate) / 50.0,
+            len(r.candidate.split()) / 10.0,
+            jaccard(r.candidate, r.question),
+            1.0 - ans_jaccard,
+        ])
+    return np.array(rows, dtype=float).reshape(-1, 8)
 
-    return np.column_stack([f1, f2, f3, f4, f5, f6, f7, f8])
-
-
-t0 = time.time()
-Xd_train = distractor_features(dist_train)
-Xd_val   = distractor_features(dist_val)
-yd_train = dist_train['label'].values
-yd_val   = dist_val['label'].values
-print(f"  Feature matrix : {Xd_train.shape}  ({time.time()-t0:.1f}s)")
-
-cw_arr = compute_class_weight("balanced", classes=np.array([0,1]), y=yd_train)
-cw_d   = {0: cw_arr[0], 1: cw_arr[1]}
-print(f"  Class weights  : {cw_d}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 4. TRAIN DISTRACTOR RANKER
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[4] Training distractor rankers...")
-
-# 4a. Logistic Regression
-print("  [LR] Distractor ranker...")
-t0 = time.time()
-dist_lr = LogisticRegression(C=1.0, class_weight=cw_d,
-                             max_iter=500, random_state=RANDOM_STATE)
-dist_lr.fit(Xd_train, yd_train)
-dlr_preds = dist_lr.predict(Xd_val)
-dlr_probs = dist_lr.predict_proba(Xd_val)[:, 1]
-
-dlr_acc  = accuracy_score(yd_val, dlr_preds)
-dlr_f1   = f1_score(yd_val, dlr_preds, average="macro")
-dlr_prec = precision_score(yd_val, dlr_preds, zero_division=0)
-dlr_rec  = recall_score(yd_val, dlr_preds, zero_division=0)
-print(f"  Done ({time.time()-t0:.1f}s) | Acc:{dlr_acc:.4f} P:{dlr_prec:.4f} R:{dlr_rec:.4f} F1:{dlr_f1:.4f}")
-print(classification_report(yd_val, dlr_preds,
-      target_names=["bad_distractor","good_distractor"], zero_division=0))
-print("  Confusion Matrix:\n", confusion_matrix(yd_val, dlr_preds))
-
-# 4b. Random Forest
-print("  [RF] Distractor ranker...")
-t0 = time.time()
-dist_rf = RandomForestClassifier(n_estimators=200, max_depth=10,
-                                  class_weight=cw_d,
-                                  random_state=RANDOM_STATE, n_jobs=1)
-dist_rf.fit(Xd_train, yd_train)
-drf_preds = dist_rf.predict(Xd_val)
-drf_probs = dist_rf.predict_proba(Xd_val)[:, 1]
-
-drf_acc  = accuracy_score(yd_val, drf_preds)
-drf_f1   = f1_score(yd_val, drf_preds, average="macro")
-drf_prec = precision_score(yd_val, drf_preds, zero_division=0)
-drf_rec  = recall_score(yd_val, drf_preds, zero_division=0)
-print(f"  Done ({time.time()-t0:.1f}s) | Acc:{drf_acc:.4f} P:{drf_prec:.4f} R:{drf_rec:.4f} F1:{drf_f1:.4f}")
-print(classification_report(yd_val, drf_preds,
-      target_names=["bad_distractor","good_distractor"], zero_division=0))
-print("  Confusion Matrix:\n", confusion_matrix(yd_val, drf_preds))
-
-print("\n  RF Feature importances (distractor features):")
-feat_names = ["jaccard_ans","char_overlap","art_coverage","q_coverage",
-              "cand_len","cand_words","jaccard_q","ans_diff"]
-for name, imp in sorted(zip(feat_names, dist_rf.feature_importances_),
-                        key=lambda x: x[1], reverse=True):
-    print(f"    {name:<20} {imp:.4f}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 5. DISTRACTOR GENERATION EVALUATION
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[5] Distractor generation evaluation on val set (20 samples)...")
 
 def generate_distractors(article, question, answer, ranker, top_k=3):
-    art_c = clean(article)
-    ans_c = clean(answer)
-    q_c   = clean(question)
-
-    content = extract_content_words(art_c)
-    ans_words = set(ans_c.split())
-    candidates = list(set(w for w in content
-                          if w not in ans_words and len(w) > 3))
-
+    """
+    Up to top_k passage phrases, best ranked first, with no word in common.
+    Returns fewer when the passage is too short to supply them.
+    """
+    candidates = extract_candidates(article, answer)
     if not candidates:
-        return ["[no candidate]"] * top_k
+        return []
 
-    rows = pd.DataFrame({
-        'article':     [art_c] * len(candidates),
-        'question':    [q_c]   * len(candidates),
-        'answer_text': [ans_c] * len(candidates),
+    probs = ranker.predict_proba(distractor_features(pd.DataFrame({
+        'article':     clean(article),
+        'question':    clean(question),
+        'answer_text': clean(answer),
         'candidate':   candidates,
-    })
-    feats = distractor_features(rows)
-    probs = ranker.predict_proba(feats)[:, 1]
+    })))[:, 1]
 
-    ranked_idx = np.argsort(probs)[::-1]
-    chosen, chosen_words = [], set()
-    for idx in ranked_idx:
-        cand = candidates[idx]
-        cand_set = set(cand.split())
-        if not cand_set & chosen_words:
-            chosen.append(cand)
-            chosen_words |= cand_set
+    chosen, used = [], set()
+    for idx in np.argsort(-probs, kind='stable'):
+        words = set(candidates[idx].split()) - STOPWORDS
+        if words & used:
+            continue
+        chosen.append(candidates[idx])
+        used |= words
         if len(chosen) == top_k:
             break
-
-    while len(chosen) < top_k:
-        chosen.append("[no candidate]")
     return chosen
 
 
-sample_val = val_raw.sample(min(20, len(val_raw)), random_state=RANDOM_STATE)
-hits, total_dist = 0, 0
-
-print(f"\n  {'Question':<45} {'Correct Answer':<20} {'Generated Distractors'}")
-print(f"  {'-'*100}")
-
-for _, row in sample_val.iterrows():
-    art   = row['article']
-    q     = row['question']
-    ans   = row[row['answer']]
-    wrong = [row[o] for o in ['A','B','C','D'] if o != row['answer']]
-
-    gen = generate_distractors(art, q, ans, dist_rf, top_k=3)
-
-    for g in gen:
-        for w in wrong:
-            if jaccard(clean(g), clean(w)) > 0.1:
-                hits += 1
-                break
-    total_dist += 3
-
-    q_short   = q[:44]
-    ans_short = ans[:19]
-    print(f"  {q_short:<45} {ans_short:<20} {gen}")
-
-distractor_precision = hits / total_dist
-print(f"\n  Distractor overlap precision (Jaccard>0.1): {distractor_precision:.4f}")
-print(f"  (Measures how often generated distractors resemble real RACE distractors)")
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. BUILD HINT TRAINING DATA
+# HINTS
 # ─────────────────────────────────────────────────────────────────────────────
-print("\n[6] Building hint training dataset...")
+
+def hint_features(sentences, question, answer):
+    """8 features per cleaned sentence; the README lists them in this order."""
+    n, ans_words = len(sentences), set(answer.split()) - STOPWORDS
+    return np.array([[
+        jaccard(sent, question),
+        token_coverage(sent, question),
+        i / (n - 1 + 1e-9),
+        len(sent) / 50.0,
+        len(ans_words & set(sent.split())) / (len(ans_words) + 1e-9),
+        len(question.split()) / 10.0,
+        len(sent.split()) / 20.0,
+        jaccard(sent, answer),
+    ] for i, sent in enumerate(sentences)], dtype=float).reshape(-1, 8)
+
 
 def build_hint_dataset(df, sample_size=None):
+    """One row per sentence; label 1 when it holds over 30% of the answer's words."""
     if sample_size:
         df = df.sample(min(sample_size, len(df)), random_state=RANDOM_STATE)
 
-    rows = []
+    blocks = []
     for _, row in df.iterrows():
-        art  = clean(row['article'])
-        q    = clean(row['question'])
-        ans  = clean(row[row['answer']])
-        sents = split_sentences(art)
-        if not sents:
-            continue
-
-        ans_words = set(ans.split()) - STOPWORDS
-        n = len(sents)
-
-        for i, sent in enumerate(sents):
-            sent_words = set(sent.split()) - STOPWORDS
-            ans_overlap = len(ans_words & sent_words) / (len(ans_words) + 1e-9)
-            label = 1 if ans_overlap > 0.3 else 0
-
-            rows.append({
-                'sentence':  sent,
-                'question':  q,
-                'answer':    ans,
-                'label':     label,
-                'f1': jaccard(sent, q),
-                'f2': token_coverage(q, sent),
-                'f3': i / (n - 1 + 1e-9),
-                'f4': len(sent) / 50.0,
-                'f5': ans_overlap,
-                'f6': len(q.split()) / 10.0,
-                'f7': len(sent.split()) / 20.0,
-                'f8': jaccard(sent, ans),
-            })
-
-    return pd.DataFrame(rows)
+        sents = [clean(s) for s in split_sentences(row['article'])]
+        if sents:
+            blocks.append(hint_features(sents, clean(row['question']),
+                                        clean(row[row['answer']])))
+    data = pd.DataFrame(np.vstack(blocks), columns=[f'f{i}' for i in range(1, 9)])
+    data['label'] = (data['f5'] > 0.3).astype(int)
+    return data
 
 
-t0 = time.time()
-hint_train = build_hint_dataset(train_raw, sample_size=10000)
-hint_val   = build_hint_dataset(val_raw,   sample_size=1500)
-print(f"  Train sentences : {len(hint_train):,}  |  label mean: {hint_train['label'].mean():.3f}")
-print(f"  Val   sentences : {len(hint_val):,}  ({time.time()-t0:.1f}s)")
+def generate_hints(article, question, answer, scorer, n_hints=3):
+    """Sentences from the passage, least revealing first."""
+    sents = split_sentences(article)
+    if not sents:
+        return ["Read the passage carefully."] * n_hints
 
-FEAT_COLS = ['f1','f2','f3','f4','f5','f6','f7','f8']
-Xh_train = hint_train[FEAT_COLS].values
-Xh_val   = hint_val[FEAT_COLS].values
-yh_train = hint_train['label'].values
-yh_val   = hint_val['label'].values
+    feats = hint_features([clean(s) for s in sents], clean(question), clean(answer))
+    probs = scorer.predict_proba(feats)[:, 1]
 
-cw_h_arr = compute_class_weight("balanced", classes=np.array([0,1]), y=yh_train)
-cw_h     = {0: cw_h_arr[0], 1: cw_h_arr[1]}
+    hints = list(dict.fromkeys(sents[i] for i in np.argsort(-probs, kind='stable')))[:n_hints]
+    hints += ["Read the passage carefully."] * (n_hints - len(hints))
+    return hints[::-1]
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 7. TRAIN HINT SCORER
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[7] Training hint scorer (Logistic Regression)...")
-t0 = time.time()
-hint_lr = LogisticRegression(C=1.0, class_weight=cw_h,
-                             max_iter=500, random_state=RANDOM_STATE)
-hint_lr.fit(Xh_train, yh_train)
-hlr_preds = hint_lr.predict(Xh_val)
-hlr_probs = hint_lr.predict_proba(Xh_val)[:, 1]
-
-hlr_acc  = accuracy_score(yh_val, hlr_preds)
-hlr_f1   = f1_score(yh_val, hlr_preds, average="macro")
-hlr_prec = precision_score(yh_val, hlr_preds, zero_division=0)
-hlr_rec  = recall_score(yh_val, hlr_preds, zero_division=0)
-r2       = r2_score(yh_val, hlr_probs)
-
-print(f"  Done ({time.time()-t0:.1f}s)")
-print(f"  Acc:{hlr_acc:.4f}  P:{hlr_prec:.4f}  R:{hlr_rec:.4f}  F1:{hlr_f1:.4f}  R²:{r2:.4f}")
-print(classification_report(yh_val, hlr_preds,
-      target_names=["weak_hint","strong_hint"], zero_division=0))
 
 def precision_at_k(y_true, y_probs, k=3):
     idx = np.argsort(y_probs)[::-1][:k]
     return y_true[idx].mean()
 
-pak = precision_at_k(yh_val, hlr_probs, k=3)
-print(f"  Precision@3 (top-3 hint sentences): {pak:.4f}")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# INFERENCE HELPERS  (used by inference.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_model_b(ranker: str = "rf") -> dict:
+    """Load the trained distractor ranker ('rf' or 'lr') and the hint scorer."""
+    return {
+        "ranker": joblib.load(os.path.join(MODEL_DIR, f"distractor_{ranker}.pkl")),
+        "scorer": joblib.load(os.path.join(MODEL_DIR, "hint_scorer_lr.pkl")),
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 8. HINT GENERATION DEMO
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[8] Hint generation demo (5 samples)...")
-
-def generate_hints(article, question, answer, scorer, n_hints=3):
-    art_c = clean(article)
-    q_c   = clean(question)
-    ans_c = clean(answer)
-    sents = split_sentences(art_c)
-    if not sents:
-        return ["No hints available."] * n_hints
-
-    n = len(sents)
-    ans_words = set(ans_c.split()) - STOPWORDS
-
-    feat_rows = []
-    for i, sent in enumerate(sents):
-        sent_words = set(sent.split()) - STOPWORDS
-        ans_overlap = len(ans_words & sent_words) / (len(ans_words) + 1e-9)
-        feat_rows.append([
-            jaccard(sent, q_c),
-            token_coverage(q_c, sent),
-            i / (n - 1 + 1e-9),
-            len(sent) / 50.0,
-            ans_overlap,
-            len(q_c.split()) / 10.0,
-            len(sent.split()) / 20.0,
-            jaccard(sent, ans_c),
-        ])
-
-    probs  = scorer.predict_proba(np.array(feat_rows))[:, 1]
-    ranked = np.argsort(probs)[::-1]
-
-    hints_raw = []
-    for idx in ranked:
-        if sents[idx] not in hints_raw:
-            hints_raw.append(sents[idx])
-        if len(hints_raw) == n_hints:
-            break
-    while len(hints_raw) < n_hints:
-        hints_raw.append("Read the passage carefully.")
-
-    return list(reversed(hints_raw))
-
-
-sample5 = val_raw.sample(5, random_state=RANDOM_STATE)
-for _, row in sample5.iterrows():
-    art   = row['article']
-    q     = row['question']
-    ans   = row[row['answer']]
-    hints = generate_hints(art, q, ans, hint_lr)
-    print(f"\n  Q : {q[:80]}")
-    print(f"  A : {ans[:60]}")
-    print(f"  Hint 1 (vague)   : {hints[0][:100]}")
-    print(f"  Hint 2 (medium)  : {hints[1][:100]}")
-    print(f"  Hint 3 (explicit): {hints[2][:100]}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 9. SUMMARY
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n" + "=" * 60)
-print("  SUMMARY — Model B Evaluation")
-print("=" * 60)
-print("\n  DISTRACTOR RANKER")
-print(f"  {'Model':<8} {'Accuracy':>10} {'Precision':>10} {'Recall':>10} {'F1':>10}")
-print(f"  {'-'*50}")
-print(f"  {'LR':<8} {dlr_acc:>10.4f} {dlr_prec:>10.4f} {dlr_rec:>10.4f} {dlr_f1:>10.4f}")
-print(f"  {'RF':<8} {drf_acc:>10.4f} {drf_prec:>10.4f} {drf_rec:>10.4f} {drf_f1:>10.4f}")
-print(f"\n  Distractor overlap precision : {distractor_precision:.4f}")
-print(f"\n  HINT SCORER (Logistic Regression)")
-print(f"  Accuracy   : {hlr_acc:.4f}")
-print(f"  Precision  : {hlr_prec:.4f}")
-print(f"  Recall     : {hlr_rec:.4f}")
-print(f"  F1         : {hlr_f1:.4f}")
-print(f"  R² Score   : {r2:.4f}")
-print(f"  Precision@3: {pak:.4f}")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 10. SAVE ARTIFACTS
-# ─────────────────────────────────────────────────────────────────────────────
-print("\n[10] Saving artifacts...")
-joblib.dump(dist_lr,  os.path.join(MODEL_DIR, "distractor_lr.pkl"))
-joblib.dump(dist_rf,  os.path.join(MODEL_DIR, "distractor_rf.pkl"))
-joblib.dump(hint_lr,  os.path.join(MODEL_DIR, "hint_scorer_lr.pkl"))
-
-eval_df = pd.DataFrame([
-    {"component": "Distractor LR", "accuracy": dlr_acc, "precision": dlr_prec,
-     "recall": dlr_rec, "f1": dlr_f1, "r2": None, "precision_at_3": None},
-    {"component": "Distractor RF", "accuracy": drf_acc, "precision": drf_prec,
-     "recall": drf_rec, "f1": drf_f1, "r2": None, "precision_at_3": None},
-    {"component": "Hint Scorer LR", "accuracy": hlr_acc, "precision": hlr_prec,
-     "recall": hlr_rec, "f1": hlr_f1, "r2": r2, "precision_at_3": pak},
-])
-eval_df.to_csv(os.path.join(MODEL_DIR, "model_b_eval.csv"), index=False)
-
-print(f"  Saved to {MODEL_DIR}")
-print("\nDone! Next step: build the Streamlit UI (ui/app.py)")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 11. INFERENCE HELPERS  (imported by the UI)
+# TRAINING  (only runs when executed directly)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_distractors(article: str, question: str, answer: str,
-                    model: str = "rf", top_k: int = 3) -> list[str]:
-    """
-    Returns top_k distractor strings for the given article+question+answer.
-    model = 'rf' or 'lr'
-    """
-    ranker = joblib.load(os.path.join(MODEL_DIR, f"distractor_{model}.pkl"))
-    return generate_distractors(article, question, answer, ranker, top_k=top_k)
+def main():
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 1. LOAD DATA
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("=" * 60)
+    print("  Model B Training — Distractor & Hint Generator")
+    print("=" * 60)
+    print("\n[1] Loading data...")
+
+    train_raw, val_raw, test_raw = load_data()
+
+    for df in (train_raw, val_raw, test_raw):
+        for col in ['article', 'question', 'A', 'B', 'C', 'D', 'answer']:
+            df[col] = df[col].fillna("").astype(str)
+
+    print(f"  Train : {len(train_raw):,} questions")
+    print(f"  Val   : {len(val_raw):,} questions")
 
 
-def get_hints(article: str, question: str, answer: str) -> list[str]:
-    """
-    Returns [hint1, hint2, hint3] where hint1 is vague, hint3 is explicit.
-    """
-    scorer = joblib.load(os.path.join(MODEL_DIR, "hint_scorer_lr.pkl"))
-    return generate_hints(article, question, answer, scorer, n_hints=3)
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 2. BUILD DISTRACTOR TRAINING DATA
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[2] Building distractor training dataset...")
+
+
+    t0 = time.time()
+    dist_train = build_distractor_dataset(train_raw, sample_size=15000)
+    dist_val   = build_distractor_dataset(val_raw,   sample_size=2000)
+    print(f"  Train samples : {len(dist_train):,}  |  label mean: {dist_train['label'].mean():.3f}")
+    print(f"  Val   samples : {len(dist_val):,}  ({time.time()-t0:.1f}s)")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 3. DISTRACTOR FEATURES
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[3] Engineering distractor features...")
+
+
+    t0 = time.time()
+    Xd_train = distractor_features(dist_train)
+    Xd_val   = distractor_features(dist_val)
+    yd_train = dist_train['label'].values
+    yd_val   = dist_val['label'].values
+    print(f"  Feature matrix : {Xd_train.shape}  ({time.time()-t0:.1f}s)")
+
+    cw_arr = compute_class_weight("balanced", classes=np.array([0,1]), y=yd_train)
+    cw_d   = {0: cw_arr[0], 1: cw_arr[1]}
+    print(f"  Class weights  : {cw_d}")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 4. TRAIN DISTRACTOR RANKER
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[4] Training distractor rankers...")
+
+    # 4a. Logistic Regression
+    print("  [LR] Distractor ranker...")
+    t0 = time.time()
+    dist_lr = LogisticRegression(C=1.0, class_weight=cw_d,
+                                 max_iter=500, random_state=RANDOM_STATE)
+    dist_lr.fit(Xd_train, yd_train)
+    dlr_preds = dist_lr.predict(Xd_val)
+    dlr_probs = dist_lr.predict_proba(Xd_val)[:, 1]
+
+    dlr_acc  = accuracy_score(yd_val, dlr_preds)
+    dlr_f1   = f1_score(yd_val, dlr_preds, average="macro")
+    dlr_prec = precision_score(yd_val, dlr_preds, zero_division=0)
+    dlr_rec  = recall_score(yd_val, dlr_preds, zero_division=0)
+    print(f"  Done ({time.time()-t0:.1f}s) | Acc:{dlr_acc:.4f} P:{dlr_prec:.4f} R:{dlr_rec:.4f} F1:{dlr_f1:.4f}")
+    print(classification_report(yd_val, dlr_preds,
+          target_names=["bad_distractor","good_distractor"], zero_division=0))
+    print("  Confusion Matrix:\n", confusion_matrix(yd_val, dlr_preds))
+
+    # 4b. Random Forest
+    print("  [RF] Distractor ranker...")
+    t0 = time.time()
+    dist_rf = RandomForestClassifier(n_estimators=200, max_depth=10,
+                                      class_weight=cw_d,
+                                      random_state=RANDOM_STATE, n_jobs=1)
+    dist_rf.fit(Xd_train, yd_train)
+    drf_preds = dist_rf.predict(Xd_val)
+    drf_probs = dist_rf.predict_proba(Xd_val)[:, 1]
+
+    drf_acc  = accuracy_score(yd_val, drf_preds)
+    drf_f1   = f1_score(yd_val, drf_preds, average="macro")
+    drf_prec = precision_score(yd_val, drf_preds, zero_division=0)
+    drf_rec  = recall_score(yd_val, drf_preds, zero_division=0)
+    print(f"  Done ({time.time()-t0:.1f}s) | Acc:{drf_acc:.4f} P:{drf_prec:.4f} R:{drf_rec:.4f} F1:{drf_f1:.4f}")
+    print(classification_report(yd_val, drf_preds,
+          target_names=["bad_distractor","good_distractor"], zero_division=0))
+    print("  Confusion Matrix:\n", confusion_matrix(yd_val, drf_preds))
+
+    print("\n  RF Feature importances (distractor features):")
+    feat_names = ["jaccard_ans","char_overlap","art_coverage","q_coverage",
+                  "cand_len","cand_words","jaccard_q","ans_diff"]
+    for name, imp in sorted(zip(feat_names, dist_rf.feature_importances_),
+                            key=lambda x: x[1], reverse=True):
+        print(f"    {name:<20} {imp:.4f}")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 5. DISTRACTOR GENERATION EVALUATION
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[5] Distractor generation evaluation on val set (20 samples)...")
+
+
+    sample_val = val_raw.sample(min(20, len(val_raw)), random_state=RANDOM_STATE)
+    hits, total_dist = 0, 0
+
+    print(f"\n  {'Question':<45} {'Correct Answer':<20} {'Generated Distractors'}")
+    print(f"  {'-'*100}")
+
+    for _, row in sample_val.iterrows():
+        art   = row['article']
+        q     = row['question']
+        ans   = row[row['answer']]
+        wrong = [row[o] for o in ['A','B','C','D'] if o != row['answer']]
+
+        gen = generate_distractors(art, q, ans, dist_rf, top_k=3)
+
+        for g in gen:
+            for w in wrong:
+                if jaccard(clean(g), clean(w)) > 0.1:
+                    hits += 1
+                    break
+        total_dist += len(gen)
+
+        q_short   = q[:44]
+        ans_short = ans[:19]
+        print(f"  {q_short:<45} {ans_short:<20} {gen}")
+
+    distractor_precision = hits / max(total_dist, 1)
+    print(f"\n  Distractor overlap precision (Jaccard>0.1): {distractor_precision:.4f}")
+    print(f"  (Measures how often generated distractors resemble real RACE distractors)")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 6. BUILD HINT TRAINING DATA
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[6] Building hint training dataset...")
+
+
+    t0 = time.time()
+    hint_train = build_hint_dataset(train_raw, sample_size=10000)
+    hint_val   = build_hint_dataset(val_raw,   sample_size=1500)
+    print(f"  Train sentences : {len(hint_train):,}  |  label mean: {hint_train['label'].mean():.3f}")
+    print(f"  Val   sentences : {len(hint_val):,}  ({time.time()-t0:.1f}s)")
+
+    FEAT_COLS = ['f1','f2','f3','f4','f5','f6','f7','f8']
+    Xh_train = hint_train[FEAT_COLS].values
+    Xh_val   = hint_val[FEAT_COLS].values
+    yh_train = hint_train['label'].values
+    yh_val   = hint_val['label'].values
+
+    cw_h_arr = compute_class_weight("balanced", classes=np.array([0,1]), y=yh_train)
+    cw_h     = {0: cw_h_arr[0], 1: cw_h_arr[1]}
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 7. TRAIN HINT SCORER
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[7] Training hint scorer (Logistic Regression)...")
+    t0 = time.time()
+    hint_lr = LogisticRegression(C=1.0, class_weight=cw_h,
+                                 max_iter=500, random_state=RANDOM_STATE)
+    hint_lr.fit(Xh_train, yh_train)
+    hlr_preds = hint_lr.predict(Xh_val)
+    hlr_probs = hint_lr.predict_proba(Xh_val)[:, 1]
+
+    hlr_acc  = accuracy_score(yh_val, hlr_preds)
+    hlr_f1   = f1_score(yh_val, hlr_preds, average="macro")
+    hlr_prec = precision_score(yh_val, hlr_preds, zero_division=0)
+    hlr_rec  = recall_score(yh_val, hlr_preds, zero_division=0)
+    r2       = r2_score(yh_val, hlr_probs)
+
+    print(f"  Done ({time.time()-t0:.1f}s)")
+    print(f"  Acc:{hlr_acc:.4f}  P:{hlr_prec:.4f}  R:{hlr_rec:.4f}  F1:{hlr_f1:.4f}  R²:{r2:.4f}")
+    print(classification_report(yh_val, hlr_preds,
+          target_names=["weak_hint","strong_hint"], zero_division=0))
+
+
+    pak = precision_at_k(yh_val, hlr_probs, k=3)
+    print(f"  Precision@3 (top-3 hint sentences): {pak:.4f}")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 8. HINT GENERATION DEMO
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[8] Hint generation demo (5 samples)...")
+
+
+    sample5 = val_raw.sample(min(5, len(val_raw)), random_state=RANDOM_STATE)
+    for _, row in sample5.iterrows():
+        art   = row['article']
+        q     = row['question']
+        ans   = row[row['answer']]
+        hints = generate_hints(art, q, ans, hint_lr)
+        print(f"\n  Q : {q[:80]}")
+        print(f"  A : {ans[:60]}")
+        print(f"  Hint 1 (vague)   : {hints[0][:100]}")
+        print(f"  Hint 2 (medium)  : {hints[1][:100]}")
+        print(f"  Hint 3 (explicit): {hints[2][:100]}")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 9. SUMMARY
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("  SUMMARY — Model B Evaluation")
+    print("=" * 60)
+    print("\n  DISTRACTOR RANKER")
+    print(f"  {'Model':<8} {'Accuracy':>10} {'Precision':>10} {'Recall':>10} {'F1':>10}")
+    print(f"  {'-'*50}")
+    print(f"  {'LR':<8} {dlr_acc:>10.4f} {dlr_prec:>10.4f} {dlr_rec:>10.4f} {dlr_f1:>10.4f}")
+    print(f"  {'RF':<8} {drf_acc:>10.4f} {drf_prec:>10.4f} {drf_rec:>10.4f} {drf_f1:>10.4f}")
+    print(f"\n  Distractor overlap precision : {distractor_precision:.4f}")
+    print(f"\n  HINT SCORER (Logistic Regression)")
+    print(f"  Accuracy   : {hlr_acc:.4f}")
+    print(f"  Precision  : {hlr_prec:.4f}")
+    print(f"  Recall     : {hlr_rec:.4f}")
+    print(f"  F1         : {hlr_f1:.4f}")
+    print(f"  R² Score   : {r2:.4f}")
+    print(f"  Precision@3: {pak:.4f}")
+
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # 10. SAVE ARTIFACTS
+    # ─────────────────────────────────────────────────────────────────────────────
+    print("\n[10] Saving artifacts...")
+    joblib.dump(dist_lr,  os.path.join(MODEL_DIR, "distractor_lr.pkl"))
+    joblib.dump(dist_rf,  os.path.join(MODEL_DIR, "distractor_rf.pkl"))
+    joblib.dump(hint_lr,  os.path.join(MODEL_DIR, "hint_scorer_lr.pkl"))
+
+    eval_df = pd.DataFrame([
+        {"component": "Distractor LR", "accuracy": dlr_acc, "precision": dlr_prec,
+         "recall": dlr_rec, "f1": dlr_f1, "r2": None, "precision_at_3": None},
+        {"component": "Distractor RF", "accuracy": drf_acc, "precision": drf_prec,
+         "recall": drf_rec, "f1": drf_f1, "r2": None, "precision_at_3": None},
+        {"component": "Hint Scorer LR", "accuracy": hlr_acc, "precision": hlr_prec,
+         "recall": hlr_rec, "f1": hlr_f1, "r2": r2, "precision_at_3": pak},
+    ])
+    eval_df.to_csv(os.path.join(MODEL_DIR, "model_b_eval.csv"), index=False)
+
+    print(f"  Saved to {MODEL_DIR}")
+    print("\nDone! Next step: build the Streamlit UI (ui/app.py)")
+
+
+if __name__ == "__main__":
+    main()
