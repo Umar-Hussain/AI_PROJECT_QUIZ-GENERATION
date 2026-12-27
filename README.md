@@ -17,7 +17,7 @@ A classical machine learning pipeline for automated MCQ answer verification, dis
 7. [User Interface](#7-user-interface)
 8. [Running Tests](#8-running-tests)
 9. [Results Summary](#9-results-summary)
-10. [Known Issues](#10-known-issues)
+10. [Known Limitations](#10-known-limitations)
 
 ---
 
@@ -83,7 +83,8 @@ project/
 │   └── app.py                  # Streamlit web interface
 │
 └── tests/
-    └── test_inference.py       # Unit tests for the inference pipeline
+    ├── test_inference.py       # Unit tests for the inference pipeline
+    └── test_pipeline.py        # Preprocessing, features and models on tiny made-up data
 ```
 
 ---
@@ -101,24 +102,15 @@ project/
 pip install -r requirements.txt
 ```
 
-A minimal `requirements.txt`:
-
-```
-pandas
-numpy
-scikit-learn
-scipy
-joblib
-streamlit
-plotly
-xgboost
-```
-
 ### Download RACE data
 
 The RACE dataset is available at http://www.cs.cmu.edu/~glai1/data/race/
 
-After downloading, place the files so that `dataLoader.py` can find them. By default `BASE_DIR` in `dataLoader.py` points to the project root; ensure `data/raw/` contains the RACE train/val/test splits (CSV or JSON format as expected by your `dataLoader.py`).
+The loader reads one CSV, `data/raw/train.csv`, and makes its own 80/10/10 split. The first column is an index; the rest are:
+
+```
+id, article, question, A, B, C, D, answer        # answer is A, B, C or D
+```
 
 ---
 
@@ -219,7 +211,7 @@ The key metric: within each question group (4 rows), softmax-normalise the four 
 
 ### Distractor generation
 
-**Candidate extraction:** content words (≥3 chars, non-stopword, not in the correct answer) are extracted from the cleaned article.
+**Candidate extraction:** words and phrases about as long as the correct answer, taken from within single sentences. They never start or end with a stopword and never contain a content word of the answer.
 
 **8 features per candidate:**
 1. Jaccard(candidate, correct answer)
@@ -231,9 +223,9 @@ The key metric: within each question group (4 rows), softmax-normalise the four 
 7. Jaccard(candidate, question)
 8. Dissimilarity from correct answer (1 − feature 1)
 
-**Training labels:** real RACE wrong options = positive (good distractor), random article words = negative (bad distractor), 1:2 ratio.
+**Training labels:** real RACE wrong options = positive (good distractor), unrelated passage phrases = negative (bad distractor), 1:2 ratio.
 
-**Models:** Logistic Regression + Random Forest. Random Forest is used at inference. A diversity filter rejects candidates with cosine similarity >0.7 to already-chosen distractors.
+**Models:** Logistic Regression + Random Forest. Random Forest is used at inference. A diversity filter skips candidates that share a content word with an already-chosen distractor.
 
 ### Hint generation
 
@@ -259,13 +251,13 @@ The Streamlit UI (`ui/app.py`) has three screens:
 
 ### Screen 1 — Article Input
 
-- **Load RACE Sample:** draws a random question from 500 pre-loaded validation examples with all four original options.
+- **Load RACE Sample:** draws a random question from the first 500 loaded RACE questions with all four original options.
 - **Custom mode:** paste any passage, enter a question and correct answer. Model B generates three distractors automatically to complete the MCQ.
 - Passage word count and sentence count shown in real time.
 
 ### Screen 2 — Quiz View
 
-- Scrollable passage preview, question card, four clickable option buttons.
+- Scrollable full passage, question card, four clickable option buttons.
 - After checking: colour-coded results (green = correct, red = wrong), Model A confidence bar chart per option.
 - Hint panel (right column): progressive disclosure via Reveal Hint 1 → 2 → 3 → Reveal Answer buttons.
 - Next Question button loads a fresh RACE sample in one click.
@@ -290,10 +282,12 @@ The sidebar shows green/red indicators for Model A and Model B. If models are no
 python tests/test_inference.py
 
 # Or with pytest
-pytest tests/test_inference.py -v
+pytest tests -v
 ```
 
-Tests are split into three classes:
+`tests/test_pipeline.py` fits tiny models on made-up stories, so it always runs without RACE or trained artefacts.
+
+`tests/test_inference.py` is split into three classes:
 
 - `TestTextUtilities` — tests `_clean`, `_extract_context`, `_build_combined` with no models needed; always runs.
 - `TestPredictFunction` — integration tests for `verify_answer`, `generate_distractors`, `generate_hints`, and the full `predict` pipeline; skipped automatically if trained artefacts are not found.
@@ -331,21 +325,8 @@ One enforced requirement: full inference must complete in under 10 seconds (`tes
 
 ---
 
-## 10. Known Issues
+## 10. Known Limitations
 
-The following issues exist in the submitted codebase and should be resolved before running the full pipeline end-to-end:
-
-**processing.py — unresolved git merge conflict**
-The file contains a `<<<<<<< HEAD` / `=======` / `>>>>>>>` conflict block inside `expand_options()`. The file will raise a `SyntaxError` on import. Resolve by keeping the smart Jaccard sentence-extraction version (the HEAD branch) and deleting the conflict markers and the old `ARTICLE_TRUNC` version.
-
-**inference.py — artefact names do not match model_b_train.py outputs**
-`load_models()` tries to load `sent_vectorizer.pkl`, `hint_gb.pkl`, and `freq_map.pkl` from `models/model_b/traditional/`. Model B saves `hint_scorer_lr.pkl` to `models/model_b/`. Update `load_models()` to load `hint_scorer_lr.pkl` from `MODEL_B_DIR = models/model_b/` and remove references to the non-existent artefacts.
-
-**evaluate.py — MODEL_A_DIR path mismatch**
-`evaluate.py` sets `MODEL_A_DIR = models/model_A` (capital A) while `model_A_Train.py` saves to `models/model_a/traditional/`. On case-sensitive filesystems (Linux) this causes a `FileNotFoundError`. Update `MODEL_A_DIR` to `models/model_a/traditional/`.
-
-**evaluate.py — calls non-existent Model B functions**
-`evaluate_model_b()` imports `load_model_b` and `select_distractors` from `model_b_train`, neither of which is defined there. Replace with the actual inference functions (`get_distractors`, `get_hints`, `generate_distractors`, `generate_hints`) as defined in `model_b_train.py`.
-
-**model_b_train.py — training code runs at module level**
-Top-level training code (data loading, model fitting) executes on import, which means `from model_b_train import get_distractors` triggers a full training run. Wrap everything above the inference helper functions in `if __name__ == "__main__":`.
+- **The figures in section 9 predate the pipeline fixes and need a new run.** The final version changed the features (sentence-level context, a cosine feature that compares matching words, hints trained on every sentence, phrase-level distractor negatives). Retrain on RACE and update the tables.
+- Model A is a bag-of-words baseline. It cannot follow inference or negation, which explains most of the gap to BERT.
+- Distractors are phrases copied from the passage, so they do not always fit the question grammatically. A very short passage can yield fewer than three.
