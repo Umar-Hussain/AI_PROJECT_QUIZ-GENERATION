@@ -3,7 +3,7 @@ ui/app.py — Intelligent Reading Comprehension & Quiz Generation System
 NUCES AI Project 2026 | Streamlit UI
 """
 
-import os, sys, time, random, re
+import html, os, sys, time, random, re
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -18,6 +18,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+from inference import load_models, verify_answer, generate_distractors, generate_hints
 
 # ── Page Config ────────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -109,20 +111,12 @@ div[data-testid="stTabs"] button[aria-selected="true"] {
 
 # ── Model Loading ──────────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner=False)
-def load_model_a():
+def load_quiz_models():
+    """Returns (models, None), or (None, reason) when they are not trained yet."""
     try:
-        from model_A_Train import predict_answer
-        return predict_answer
-    except Exception:
-        return None
-
-@st.cache_resource(show_spinner=False)
-def load_model_b():
-    try:
-        from model_b_train import load_model_b as lmb, generate as gen
-        return lmb(), gen
-    except Exception:
-        return None, None
+        return load_models(), None
+    except FileNotFoundError as ex:
+        return None, f"Missing `{os.path.basename(ex.filename or '')}`."
 
 
 # ── Load RACE samples — NO fixed random_state so shuffle works ────────────────
@@ -257,14 +251,18 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("**Model Status**")
-    predict_answer = load_model_a()
-    b_models, generate = load_model_b()
+    models, model_error = load_quiz_models()
 
-    st.markdown(f"{'🟢' if predict_answer else '🔴'} Model A (Verifier)")
-    st.markdown(f"{'🟢' if b_models else '🔴'} Model B (Generator)")
+    status = "🟢" if models else "🔴"
+    st.markdown(f"{status} Model A (Verifier)")
+    st.markdown(f"{status} Model B (Generator)")
 
-    if not predict_answer or not b_models:
-        st.warning("Train models first:\n```\npython src/model_A_Train.py\npython src/model_b_train.py\n```")
+    if not models:
+        st.warning(f"{model_error} Train the models first:\n```\npython src/processing.py\n"
+                   "python src/model_A_Train.py\npython src/model_b_train.py\n```")
+        if st.button("↻ Check again"):
+            load_quiz_models.clear()
+            st.rerun()
 
     st.markdown("---")
     st.markdown("<div style='color:#475569;font-size:0.75rem;'>⚠️ AI-generated content. Always verify.</div>",
@@ -272,113 +270,75 @@ with st.sidebar:
 
 
 # ── Inference Helper ───────────────────────────────────────────────────────────
-def run_inference(article, question, options, correct_label):
+FALLBACK_HINTS = {
+    "hint_1": "Re-read the passage carefully.",
+    "hint_2": "Focus on key sentences related to the question.",
+    "hint_3": "The answer is stated in the article.",
+}
+
+
+def generate_and_go():
+    """Build the quiz from the current session state and open the quiz screen."""
+    state = st.session_state
+    article, question = state.article, state.question
     log_entry = {
         "timestamp":    time.strftime("%H:%M:%S"),
         "question_len": len(question), "article_len": len(article),
         "ma_pred": None, "ma_correct": None,
         "ma_latency": None, "mb_latency": None,
-        "distractors": [], "hints": {},
-        "ma_probs": {k: 0.25 for k in options},
+        "distractors": [], "hints": FALLBACK_HINTS, "ma_probs": {},
     }
 
-    # Model A — answer verification
-    if predict_answer:
-        t0 = time.time()
-        try:
-            pred_label, prob_dict = predict_answer(article, question, options)
-            log_entry["ma_pred"]    = pred_label
-            log_entry["ma_correct"] = int(pred_label == correct_label)
-            log_entry["ma_probs"]   = prob_dict
-        except Exception as ex:
-            log_entry["ma_pred"]    = correct_label
-            log_entry["ma_correct"] = 1
-            st.warning(f"Model A error: {ex}")
-        log_entry["ma_latency"] = round(time.time() - t0, 3)
-
-    # Model B — hints always; distractors only for custom text
-    if b_models and generate:
-        correct_text = options.get(correct_label, "")
-        t0 = time.time()
-        try:
-            result = generate(article, question, correct_text, models=b_models)
-            log_entry["hints"] = result.get("hints", {})
-            if not st.session_state.is_race_sample:
-                log_entry["distractors"] = result.get("distractors", [])
-        except Exception as ex:
-            log_entry["hints"] = {
-                "hint_1": "Re-read the passage carefully.",
-                "hint_2": "Focus on key sentences related to the question.",
-                "hint_3": "The answer is stated in the article.",
-            }
-            st.warning(f"Model B error: {ex}")
-        log_entry["mb_latency"] = round(time.time() - t0, 3)
-
-    # RACE samples: distractors = the wrong options
-    if st.session_state.is_race_sample:
-        log_entry["distractors"] = [
-            v for k, v in options.items() if k != correct_label
-        ]
-
-    if not log_entry["hints"]:
-        log_entry["hints"] = {
-            "hint_1": "Re-read the passage carefully.",
-            "hint_2": "Focus on key sentences related to the question.",
-            "hint_3": "The answer is stated in the article.",
-        }
-
-    st.session_state.inference_log.append(log_entry)
-    return log_entry
-
-
-# ── Helper: run full quiz generation and go to quiz screen ────────────────────
-def generate_and_go():
-    """Run inference on current session state and navigate to quiz screen."""
     with st.spinner("Running inference…"):
-        if st.session_state.is_race_sample:
-            options       = st.session_state.options
-            correct_label = st.session_state.correct_label
+        # Model B: hints always, distractors only for custom text
+        t0 = time.time()
+        if models:
+            log_entry["hints"] = generate_hints(models, article, question, state.correct_answer)
+        if state.is_race_sample:
+            log_entry["distractors"] = [
+                v for k, v in state.options.items() if k != state.correct_label
+            ]
         else:
-            options = {
-                "A": st.session_state.correct_answer,
-                "B": "...", "C": "...", "D": "...",
-            }
-            correct_label = "A"
-            st.session_state.correct_label = "A"
+            if models:
+                log_entry["distractors"] = generate_distractors(
+                    models, article, question, state.correct_answer)
+            texts = [state.correct_answer] + log_entry["distractors"]
+            random.shuffle(texts)
+            state.options       = dict(zip("ABCD", texts))
+            state.correct_label = next(
+                k for k, v in state.options.items() if v == state.correct_answer)
+        if models:
+            log_entry["mb_latency"] = round(time.time() - t0, 3)
 
-        log = run_inference(
-            st.session_state.article,
-            st.session_state.question,
-            options,
-            correct_label,
-        )
+            # Model A: runs on the final options, so custom quizzes are verified too
+            t0 = time.time()
+            pred_label, probs = verify_answer(models, article, question, state.options)
+            log_entry["ma_latency"] = round(time.time() - t0, 3)
+            log_entry["ma_pred"]    = pred_label
+            log_entry["ma_correct"] = int(pred_label == state.correct_label)
+            log_entry["ma_probs"]   = probs
 
-        # Custom text: rebuild options with generated distractors
-        if not st.session_state.is_race_sample:
-            distractors  = log["distractors"]
-            correct_text = st.session_state.correct_answer
-            all_opts     = [correct_text] + (distractors + ["", "", ""])[:3]
-            random.shuffle(all_opts)
-            labels       = ["A", "B", "C", "D"]
-            new_opts     = {l: t for l, t in zip(labels, all_opts)}
-            new_correct  = [l for l, t in new_opts.items() if t == correct_text][0]
-            st.session_state.options       = new_opts
-            st.session_state.correct_label = new_correct
+    if len(state.options) < 2:
+        st.error("No wrong options could be generated. "
+                 + ("Use a longer passage." if models else "Train the models first."))
+        return False
 
-        st.session_state.hints           = log["hints"]
-        st.session_state.distractors     = log["distractors"]
-        st.session_state.selected_option = None
-        st.session_state.checked         = False
-        st.session_state.hints_revealed  = 0
-        st.session_state.answer_revealed = False
-        st.session_state.quiz_ready      = True
-        st.session_state.current_screen  = "quiz"
-        st.session_state.auto_load_next  = False
+    state.inference_log.append(log_entry)
+    state.hints           = log_entry["hints"]
+    state.distractors     = log_entry["distractors"]
+    state.selected_option = None
+    state.checked         = False
+    state.hints_revealed  = 0
+    state.answer_revealed = False
+    state.quiz_ready      = True
+    state.current_screen  = "quiz"
+    return True
 
 
 # ── Auto-load next question if flagged ────────────────────────────────────────
 # This runs at the TOP of each rerun so the quiz screen gets the new question
-if st.session_state.get("auto_load_next", False):
+if st.session_state.auto_load_next:
+    st.session_state.auto_load_next = False
     if load_random_race():
         generate_and_go()
     st.rerun()
@@ -449,7 +409,7 @@ if st.session_state.current_screen == "input":
 
         st.markdown("<br>", unsafe_allow_html=True)
 
-        if st.button("🚀  Generate Quiz", use_container_width=True):
+        if st.button("🚀  Generate Quiz", width="stretch"):
             if not st.session_state.article.strip():
                 st.error("Please enter a reading passage.")
             elif not st.session_state.question.strip():
@@ -457,8 +417,8 @@ if st.session_state.current_screen == "input":
             elif not st.session_state.is_race_sample and not st.session_state.correct_answer.strip():
                 st.error("Please enter the correct answer.")
             else:
-                generate_and_go()
-                st.rerun()
+                if generate_and_go():
+                    st.rerun()
 
     with col_side:
         st.markdown('<div class="section-head">📋 Instructions</div>', unsafe_allow_html=True)
@@ -521,8 +481,8 @@ elif st.session_state.current_screen == "quiz":
 
     with quiz_col:
         st.markdown('<div class="section-head">📖 Passage</div>', unsafe_allow_html=True)
-        preview = st.session_state.article[:800] + ("…" if len(st.session_state.article) > 800 else "")
-        st.markdown(f'<div class="article-box">{preview}</div>', unsafe_allow_html=True)
+        passage = html.escape(st.session_state.article).replace("\n", "<br>")
+        st.markdown(f'<div class="article-box">{passage}</div>', unsafe_allow_html=True)
         st.markdown("<br>", unsafe_allow_html=True)
 
         st.markdown(
@@ -556,7 +516,7 @@ elif st.session_state.current_screen == "quiz":
                     unsafe_allow_html=True,
                 )
             else:
-                if st.button(f"{lbl}.  {text}", key=f"opt_{lbl}", use_container_width=True):
+                if st.button(f"{'● ' if lbl == st.session_state.selected_option else ''}{lbl}.  {text}", key=f"opt_{lbl}", width="stretch"):
                     st.session_state.selected_option = lbl
                     st.rerun()
 
@@ -565,13 +525,13 @@ elif st.session_state.current_screen == "quiz":
         if not st.session_state.checked:
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("✔ Check Answer", use_container_width=True,
+                if st.button("✔ Check Answer", width="stretch",
                              disabled=st.session_state.selected_option is None):
                     st.session_state.checked = True
                     st.rerun()
             with c2:
                 # "Skip" = load a fresh random question immediately
-                if st.button("⏭ Skip Question", use_container_width=True):
+                if st.button("⏭ Skip Question", width="stretch"):
                     st.session_state.auto_load_next = True
                     st.rerun()
         else:
@@ -590,7 +550,7 @@ elif st.session_state.current_screen == "quiz":
             # Model A confidence chart
             if st.session_state.inference_log:
                 probs = st.session_state.inference_log[-1].get("ma_probs", {})
-                if probs and any(v != 0.25 for v in probs.values()):
+                if probs:
                     prob_df = pd.DataFrame({
                         "Option": list(probs.keys()),
                         "Score":  [round(v * 100, 1) for v in probs.values()],
@@ -606,10 +566,10 @@ elif st.session_state.current_screen == "quiz":
                         showlegend=False, height=220,
                         margin=dict(l=0, r=0, t=40, b=0),
                     )
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig, width="stretch")
 
             # After checking: offer next question directly
-            if st.button("⏭ Next Question", use_container_width=True, key="next_after_check"):
+            if st.button("⏭ Next Question", width="stretch", key="next_after_check"):
                 st.session_state.auto_load_next = True
                 st.rerun()
 
@@ -636,11 +596,11 @@ elif st.session_state.current_screen == "quiz":
                     f'{hints.get(hint_keys[i], "Refer to the passage.")}'
                     f'</div>', unsafe_allow_html=True)
             if revealed < 3:
-                if st.button(f"🔍 Reveal Hint {revealed + 1}", use_container_width=True):
+                if st.button(f"🔍 Reveal Hint {revealed + 1}", width="stretch"):
                     st.session_state.hints_revealed += 1
                     st.rerun()
             if revealed >= 3 and not st.session_state.answer_revealed:
-                if st.button("🏳️ Reveal Answer", use_container_width=True):
+                if st.button("🏳️ Reveal Answer", width="stretch"):
                     st.session_state.answer_revealed = True
                     st.rerun()
             if st.session_state.answer_revealed:
@@ -698,8 +658,9 @@ elif st.session_state.current_screen == "analytics":
         st.stop()
 
     n_total    = len(log)
-    n_correct  = sum(e.get("ma_correct", 0) for e in log)
-    ma_acc     = n_correct / n_total if n_total else 0
+    verified   = [e["ma_correct"] for e in log if e["ma_correct"] is not None]
+    n_correct  = sum(verified)
+    ma_acc     = n_correct / len(verified) if verified else 0
     ma_lats    = [e["ma_latency"] for e in log if e.get("ma_latency")]
     mb_lats    = [e["mb_latency"] for e in log if e.get("mb_latency")]
     avg_ma_lat = np.mean(ma_lats) if ma_lats else 0
@@ -723,7 +684,7 @@ elif st.session_state.current_screen == "analytics":
     with tab1:
         c1, c2 = st.columns(2)
         with c1:
-            acc_series = [e.get("ma_correct", 0) for e in log]
+            acc_series = verified
             running    = [np.mean(acc_series[:i+1]) for i in range(len(acc_series))]
             fig = go.Figure(go.Scatter(
                 x=list(range(1, len(running)+1)), y=running,
@@ -738,17 +699,17 @@ elif st.session_state.current_screen == "analytics":
                 font_color="#94a3b8", title_font_color="#e2e8f0",
                 height=260, margin=dict(l=0, r=0, t=40, b=0),
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         with c2:
             fig2 = go.Figure()
             fig2.add_trace(go.Bar(name="Model A",
                 x=list(range(1, n_total+1)),
-                y=[e.get("ma_latency", 0) for e in log],
+                y=[e["ma_latency"] or 0 for e in log],
                 marker_color="#6366f1"))
             fig2.add_trace(go.Bar(name="Model B",
                 x=list(range(1, n_total+1)),
-                y=[e.get("mb_latency", 0) for e in log],
+                y=[e["mb_latency"] or 0 for e in log],
                 marker_color="#e879f9"))
             fig2.update_layout(
                 barmode="group", title="Inference Latency (s)",
@@ -757,13 +718,13 @@ elif st.session_state.current_screen == "analytics":
                 font_color="#94a3b8", title_font_color="#e2e8f0",
                 height=260, margin=dict(l=0, r=0, t=40, b=0),
             )
-            st.plotly_chart(fig2, use_container_width=True)
+            st.plotly_chart(fig2, width="stretch")
 
         col_pie, _ = st.columns([1, 2])
         with col_pie:
             fig3 = go.Figure(go.Pie(
                 labels=["Correct", "Incorrect"],
-                values=[n_correct, n_total - n_correct],
+                values=[n_correct, len(verified) - n_correct],
                 hole=0.55,
                 marker=dict(colors=["#34d399", "#f87171"]),
             ))
@@ -773,19 +734,19 @@ elif st.session_state.current_screen == "analytics":
                 font_color="#94a3b8", title_font_color="#e2e8f0",
                 height=240, margin=dict(l=0, r=0, t=40, b=0),
             )
-            st.plotly_chart(fig3, use_container_width=True)
+            st.plotly_chart(fig3, width="stretch")
 
     with tab2:
         log_df = pd.DataFrame([{
             "Time":    e.get("timestamp", "—"),
             "MA Pred": e.get("ma_pred", "—"),
-            "Correct?": "✅" if e.get("ma_correct") else "❌",
-            "MA Lat":  f"{e.get('ma_latency', 0):.3f}s",
-            "MB Lat":  f"{e.get('mb_latency', 0):.3f}s",
+            "Correct?": {1: "✅", 0: "❌"}.get(e["ma_correct"], "—"),
+            "MA Lat":  f"{e['ma_latency'] or 0:.3f}s",
+            "MB Lat":  f"{e['mb_latency'] or 0:.3f}s",
             "Q Len":   e.get("question_len", 0),
             "Art Len": e.get("article_len", 0),
         } for e in log])
-        st.dataframe(log_df, use_container_width=True, hide_index=True)
+        st.dataframe(log_df, width="stretch", hide_index=True)
 
     with tab3:
         export_df = pd.DataFrame([{
