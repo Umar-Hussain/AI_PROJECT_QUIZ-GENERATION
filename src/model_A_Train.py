@@ -7,7 +7,7 @@ WHAT THIS FILE DOES
 -------------------
 1.  Loads option-level expanded RACE CSVs (4 rows per question)
 2.  Vectorises with TF-IDF (25k features, trigrams) on the
-    pre-built "combined" column from preprocessing.py
+    pre-built "combined" column from processing.py
 3.  Adds cosine-similarity + 8 rich lexical features (dense)
 4.  Trains: Logistic Regression, SVM, Complement Naive Bayes,
             Random Forest, XGBoost (all with class balancing)
@@ -58,6 +58,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from dataLoader import BASE_DIR
+from processing import expand_question
 
 RANDOM_STATE = 42
 np.random.seed(RANDOM_STATE)
@@ -129,6 +130,43 @@ def build_lexical_features(df: pd.DataFrame) -> np.ndarray:
     return np.column_stack([f0,f1,f2,f3,f4,f5,f6,f7]).astype(np.float32)
 
 
+def cosine_feature(df: pd.DataFrame, artq_vec, opt_vec) -> np.ndarray:
+    """Cosine similarity between (article + question) and option, one column."""
+    aq  = artq_vec.transform((df["article"] + " " + df["question"]).tolist())
+    opt = opt_vec.transform(df["option_text"].tolist())
+    # Both vectorisers have their own vocabulary, so the option is projected
+    # onto the article vocabulary before the two are compared.
+    shared = [(artq_vec.vocabulary_[t], j) for t, j in opt_vec.vocabulary_.items()
+              if t in artq_vec.vocabulary_]
+    if not shared:
+        return np.zeros((len(df), 1))
+    cols_aq, cols_opt = map(list, zip(*shared))
+    dot   = np.asarray(aq[:, cols_aq].multiply(opt[:, cols_opt]).sum(axis=1)).ravel()
+    norms = np.sqrt(np.asarray(aq.power(2).sum(axis=1)).ravel()
+                    * np.asarray(opt.power(2).sum(axis=1)).ravel())
+    return (dot / (norms + 1e-9)).reshape(-1, 1)
+
+
+def build_feature_sets(df: pd.DataFrame, tfidf, artq_vec, opt_vec) -> dict:
+    """
+    The three inputs the classifiers use, for training and inference alike:
+      tfidf : TF-IDF of `combined`                    (NB)
+      dense : cosine (1) + lexical (8)                (RF, XGB)
+      full  : tfidf + dense                           (LR, SVM)
+    """
+    X_tfidf = tfidf.transform(df["combined"])
+    dense   = np.hstack([cosine_feature(df, artq_vec, opt_vec),
+                         build_lexical_features(df)])
+    return {
+        "tfidf": X_tfidf,
+        "dense": dense,
+        "full":  hstack([X_tfidf, csr_matrix(dense)]).tocsr(),
+    }
+
+
+FEATURE_SET = {"lr": "full", "svm": "full", "nb": "tfidf", "rf": "dense", "xgb": "dense"}
+
+
 def answer_level_accuracy(df: pd.DataFrame,
                           probs: np.ndarray,
                           label: str = "model") -> float:
@@ -173,10 +211,24 @@ def answer_level_accuracy(df: pd.DataFrame,
 # INFERENCE HELPER  (imported by app.py)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def load_model_a(model_name: str = "lr") -> dict:
+    """Load one trained classifier and the vectorisers it needs."""
+    def load(name):
+        return joblib.load(os.path.join(MODEL_DIR, name))
+    return {
+        "name":     model_name,
+        "clf":      load(f"{model_name}_classifier.pkl"),
+        "tfidf":    load("tfidf_vectorizer.pkl"),
+        "artq_vec": load("artq_vectorizer.pkl"),
+        "opt_vec":  load("opt_vectorizer.pkl"),
+    }
+
+
 def predict_answer(article: str,
                    question: str,
                    options: dict,
-                   model_name: str = "lr") -> tuple[str, dict]:
+                   model_name: str = "lr",
+                   model: dict | None = None) -> tuple[str, dict]:
     """
     Predict the correct MCQ option using the trained Model A.
 
@@ -185,29 +237,22 @@ def predict_answer(article: str,
     article    : passage text
     question   : question text
     options    : {'A': '...', 'B': '...', 'C': '...', 'D': '...'}
-    model_name : 'lr' | 'svm' | 'nb' | 'rf'
+    model_name : 'lr' | 'svm' | 'nb' | 'rf' | 'xgb'
+    model      : result of load_model_a(), to avoid reloading it every call
 
     Returns
     -------
     (predicted_label, {label: normalised_probability})
     """
-    vec = joblib.load(os.path.join(MODEL_DIR, "tfidf_vectorizer.pkl"))
-    clf = joblib.load(os.path.join(MODEL_DIR, f"{model_name}_classifier.pkl"))
+    model = model or load_model_a(model_name)
+    rows  = pd.DataFrame(expand_question(article, question, options))
+    X     = build_feature_sets(rows, model["tfidf"], model["artq_vec"],
+                               model["opt_vec"])[FEATURE_SET[model["name"]]]
 
-    rows, labels = [], []
-    for lbl, opt_text in options.items():
-        # Replicate the same "combined" format as preprocessing.py
-        combined = (train["combined"].iloc[0]   # column exists, just reuse format
-                    if False else
-                    _clean(article) + " " +
-                    (_clean(question) + " ") * 3 +
-                    (_clean(opt_text) + " ") * 4)
-        rows.append(combined)
-        labels.append(lbl)
-
-    raw   = clf.predict_proba(vec.transform(rows))[:, 1]
-    e     = np.exp(raw - raw.max())
-    norms = e / (e.sum() + 1e-9)
+    raw    = model["clf"].predict_proba(X)[:, 1]
+    e      = np.exp(raw - raw.max())
+    norms  = e / e.sum()
+    labels = rows["option_label"].tolist()
     return labels[int(np.argmax(norms))], {l: float(p) for l, p in zip(labels, norms)}
 
 
@@ -237,7 +282,7 @@ if __name__ == "__main__":
     print(f"  Val   : {len(val):,}   rows  | label mean: {y_val.mean():.3f}")
 
     # ── 2. TF-IDF on the pre-built combined column ────────────────────────────
-    # preprocessing.py already built: context_top3 + question*3 + option*4
+    # processing.py already built: context_top3 + question*3 + option*3
     # We just vectorise it here — no need to rebuild.
     print("\n[2] TF-IDF vectorisation...")
     t0 = time.time()
@@ -252,9 +297,8 @@ if __name__ == "__main__":
         norm          = "l2",
         token_pattern = r"(?u)\b\w\w+\b",
     )
-    X_train_tfidf = tfidf.fit_transform(train["combined"])
-    X_val_tfidf   = tfidf.transform(val["combined"])
-    print(f"  Shape: {X_train_tfidf.shape}  ({time.time()-t0:.1f}s)")
+    tfidf.fit(train["combined"])
+    print(f"  Vocabulary: {len(tfidf.vocabulary_):,}  ({time.time()-t0:.1f}s)")
 
     # Separate vectorisers for cosine similarity feature
     artq_vec = TfidfVectorizer(max_features=10000, stop_words="english",
@@ -264,30 +308,16 @@ if __name__ == "__main__":
     artq_vec.fit((train["article"] + " " + train["question"]).tolist())
     opt_vec.fit(train["option_text"].tolist())
 
-    def cosine_sim_col(df):
-        aq  = artq_vec.transform(
-                  (df["article"] + " " + df["question"]).tolist())
-        opt = opt_vec.transform(df["option_text"].tolist())
-        aq_n  = aq.multiply(1.0  / (np.sqrt(aq.power(2).sum(axis=1))  + 1e-9))
-        op_n  = opt.multiply(1.0 / (np.sqrt(opt.power(2).sum(axis=1)) + 1e-9))
-        return np.array(aq_n.multiply(op_n).sum(axis=1)).flatten().reshape(-1, 1)
-
     # ── 3. Lexical + Cosine Features ─────────────────────────────────────────
     print("\n[3] Building cosine + lexical features...")
     t0 = time.time()
 
-    cos_train = cosine_sim_col(train)
-    cos_val   = cosine_sim_col(val)
-    lex_train = build_lexical_features(train)
-    lex_val   = build_lexical_features(val)
+    feats_train = build_feature_sets(train, tfidf, artq_vec, opt_vec)
+    feats_val   = build_feature_sets(val,   tfidf, artq_vec, opt_vec)
 
-    # Dense matrix = cosine (1 col) + lexical (8 cols) = 9 cols
-    dense_train = np.hstack([cos_train, lex_train])
-    dense_val   = np.hstack([cos_val,   lex_val])
-
-    # Full sparse matrix for LR / SVM / NB
-    X_train = hstack([X_train_tfidf, csr_matrix(dense_train)])
-    X_val   = hstack([X_val_tfidf,   csr_matrix(dense_val)])
+    X_train_tfidf, X_val_tfidf = feats_train["tfidf"], feats_val["tfidf"]
+    dense_train,   dense_val   = feats_train["dense"], feats_val["dense"]
+    X_train,       X_val       = feats_train["full"],  feats_val["full"]
     print(f"  Dense shape  : {dense_train.shape}")
     print(f"  Sparse shape : {X_train.shape}  ({time.time()-t0:.1f}s)")
 
@@ -304,7 +334,7 @@ if __name__ == "__main__":
     # ── 5a. Logistic Regression ───────────────────────────────────────────────
     # C-sweep: pick the C value that maximises answer-level accuracy on val.
     print("\n[5a] Logistic Regression — C sweep {0.5, 1, 2, 5} ...")
-    best_lr, best_lr_ans, best_C = None, 0.0, 1.0
+    best_lr, best_lr_ans, best_C = None, -1.0, 1.0
 
     for C in [0.5, 1.0, 2.0, 5.0]:
         t0  = time.time()
@@ -582,4 +612,4 @@ if __name__ == "__main__":
     )
 
     print(f"  Saved to: {MODEL_DIR}")
-    print("\nDone!  Next step: python src/model_B_Train.py")
+    print("\nDone!  Next step: python src/model_b_train.py")

@@ -1,15 +1,17 @@
-
 """
 processing.py — RACE Dataset Preprocessing
 ==========================================
-Key improvement over v1: instead of blindly taking article[:500],
-we extract the TOP-3 most relevant sentences from the full article
-for each (question + option) pair using Jaccard word overlap.
-This is the single biggest accuracy driver for classical ML on RACE.
+Instead of blindly taking article[:500], we extract the TOP-3 most relevant
+sentences from the full article for each (question + option) pair using Jaccard
+word overlap.
+
+inference.py builds its rows with the same helpers, so a question asked in the
+UI gets exactly the features the models were trained on.
 """
-import re
 import os
+import re
 import sys
+
 import pandas as pd
 
 # Make dataLoader importable regardless of CWD.
@@ -19,19 +21,8 @@ if HERE not in sys.path:
 
 from dataLoader import load_data, BASE_DIR
 
-ARTICLE_TRUNC = 500  # chars kept from article when building `combined`
-
-
-import re
-import os
-import pandas as pd
-import numpy as np
-import sys
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-from dataLoader import load_data, BASE_DIR
+OPTION_LABELS = ['A', 'B', 'C', 'D']
+FALLBACK_CHARS = 600  # context length when an article has too few sentences
 
 
 # ── Text Cleaning ──────────────────────────────────────────────────────────────
@@ -45,18 +36,19 @@ def clean(text):
 
 
 # ── Smart Sentence Extraction ──────────────────────────────────────────────────
-def get_relevant_sentences(article_clean, query_clean, top_k=3):
+def split_sentences(article):
     """
-    Split article into sentences, score each by Jaccard overlap with the
-    query (question + option), return top-k joined as a string.
-    Falls back to first 600 chars if article is too short.
+    Split a RAW article into sentences. This has to happen before clean(),
+    which removes the punctuation that marks where sentences end.
     """
-    # Split on period / exclamation / question mark
-    sentences = re.split(r'(?<=[.!?])\s+', article_clean)
-    sentences = [s.strip() for s in sentences if len(s.strip()) > 8]
+    sentences = re.split(r'(?<=[.!?])["\'”’]?\s+', str(article).strip())
+    return [s.strip() for s in sentences if len(s.strip()) > 8]
 
+
+def select_context(sentences, query_clean, top_k=3):
+    """Join the top_k cleaned sentences with the highest Jaccard overlap to the query."""
     if len(sentences) <= top_k:
-        return article_clean[:600]
+        return ' '.join(sentences)
 
     query_words = set(query_clean.split())
     if not query_words:
@@ -65,9 +57,7 @@ def get_relevant_sentences(article_clean, query_clean, top_k=3):
     scores = []
     for sent in sentences:
         sent_words = set(sent.split())
-        overlap = len(query_words & sent_words)
-        union   = len(query_words | sent_words)
-        scores.append(overlap / (union + 1e-9))
+        scores.append(len(query_words & sent_words) / (len(query_words | sent_words) + 1e-9))
 
     # Take top_k indices, preserve original order for readability
     top_idx = sorted(
@@ -76,81 +66,52 @@ def get_relevant_sentences(article_clean, query_clean, top_k=3):
     return ' '.join(sentences[i] for i in top_idx)
 
 
+def get_relevant_sentences(article, query, top_k=3):
+    """Cleaned text of the top_k sentences of a RAW article for this query."""
+    sentences = [clean(s) for s in split_sentences(article)]
+    context = select_context(sentences, clean(query), top_k)
+    return context or clean(article)[:FALLBACK_CHARS]
+
+
 # ── Option Expansion ───────────────────────────────────────────────────────────
-def expand_options(df):
+def combine(context, question_clean, option_clean):
     """
-    Creates 4 rows per question (one per option A/B/C/D).
-    combined = top relevant sentences + question (x3) + option (x3)
+    context + question x3 + option x3.
     Repeating question/option gives TF-IDF more signal on the important tokens.
     """
+    return ' '.join([context] + [question_clean] * 3 + [option_clean] * 3)
 
-def expand_options(df):
-    article_clean  = df['article'].apply(clean).reset_index(drop=True)
-    question_clean = df['question'].apply(clean).reset_index(drop=True)
-    answer_series  = df['answer'].reset_index(drop=True)
 
-    dfs = []
+def expand_question(article, question, options):
+    """One row (dict) per option for a single question."""
+    article_clean = clean(article)
+    question_clean = clean(question)
+    sentences = [clean(s) for s in split_sentences(article)]
 
-    # Pre-clean columns once (avoid repeating .apply per option)
-    art_clean = df['article'].apply(clean)
-    q_clean   = df['question'].apply(clean)
-    A_clean   = df['A'].apply(clean)
-    B_clean   = df['B'].apply(clean)
-    C_clean   = df['C'].apply(clean)
-    D_clean   = df['D'].apply(clean)
-    opt_map   = {'A': A_clean, 'B': B_clean, 'C': C_clean, 'D': D_clean}
-
-    for option in ['A', 'B', 'C', 'D']:
-
-        opt_clean = opt_map[option]
-
-        # Build query = question + option for sentence scoring
-        query = q_clean + ' ' + opt_clean
-
-        # Extract relevant sentences row-by-row
-        context = pd.Series([
-            get_relevant_sentences(art_clean.iloc[i], query.iloc[i], top_k=3)
-            for i in range(len(df))
-        ], index=df.index)
-
-        # combined: context + question repeated 3x + option repeated 3x
-        combined = (
-            context + ' ' +
-            q_clean + ' ' + q_clean + ' ' + q_clean + ' ' +
-            opt_clean + ' ' + opt_clean + ' ' + opt_clean
-        )
-
-        temp = pd.DataFrame({
-            'article':      art_clean,
-            'question':     q_clean,
-            'option_text':  opt_clean,
-            'option_label': option,
-            'combined':     combined,
-            'label':        (df['answer'] == option).astype(int)
-        }, index=df.index)
-
-        dfs.append(temp)
-
-    return pd.concat(dfs, ignore_index=True)
-=======
-        option_clean = df[option].apply(clean).reset_index(drop=True)
-        temp = pd.DataFrame({
+    rows = []
+    for label, option in options.items():
+        option_clean = clean(option)
+        context = select_context(sentences, question_clean + ' ' + option_clean)
+        rows.append({
             'article':      article_clean,
             'question':     question_clean,
             'option_text':  option_clean,
-            'option_label': option,
-            'combined':     article_clean.str[:ARTICLE_TRUNC] + ' ' + question_clean + ' ' + option_clean,
-            'label':        (answer_series == option).astype(int),
+            'option_label': label,
+            'combined':     combine(context or article_clean[:FALLBACK_CHARS],
+                                    question_clean, option_clean),
         })
-        dfs.append(temp)
-
-    return (
-        pd.concat(dfs, ignore_index=True)
-          .sample(frac=1, random_state=42)
-          .reset_index(drop=True)
-    )
+    return rows
 
 
+def expand_options(df):
+    """Creates 4 rows per question (one per option A/B/C/D) with a 0/1 label."""
+    rows = []
+    for record in df.to_dict('records'):
+        options = {label: record[label] for label in OPTION_LABELS}
+        for row in expand_question(record['article'], record['question'], options):
+            row['label'] = int(record['answer'] == row['option_label'])
+            rows.append(row)
+    return pd.DataFrame(rows)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -158,36 +119,13 @@ if __name__ == '__main__':
     out_dir = os.path.join(BASE_DIR, 'data', 'processed')
     os.makedirs(out_dir, exist_ok=True)
 
-    train, val, test = load_data()
+    splits = dict(zip(['train', 'val', 'test'], load_data()))
 
-    print("\nExpanding options (this takes ~2-3 min due to sentence extraction)...")
-    train_exp = expand_options(train)
-    print(f"  Train expanded: {len(train_exp):,} rows")
-    val_exp = expand_options(val)
-    print(f"  Val expanded  : {len(val_exp):,} rows")
-    test_exp = expand_options(test)
-    print(f"  Test expanded : {len(test_exp):,} rows")
-
-<<<<<<< HEAD
-    print(f"\nLabel balance (should be ~0.25): {train_exp['label'].mean():.3f}")
-
-    out_dir = os.path.join(BASE_DIR, 'data', 'processed')
-    os.makedirs(out_dir, exist_ok=True)
-
-    train_exp.to_csv(os.path.join(out_dir, 'train_expanded.csv'), index=False)
-    val_exp.to_csv(  os.path.join(out_dir, 'val_expanded.csv'),   index=False)
-    test_exp.to_csv( os.path.join(out_dir, 'test_expanded.csv'),  index=False)
+    print("\nExpanding options (takes a few minutes due to sentence extraction)...")
+    for name, split in splits.items():
+        expanded = expand_options(split)
+        expanded.to_csv(os.path.join(out_dir, f'{name}_expanded.csv'), index=False)
+        print(f"  {name:<5} expanded: {len(expanded):,} rows  "
+              f"(label mean {expanded['label'].mean():.3f}, should be ~0.25)")
 
     print(f"\nDone! Files saved to {out_dir}")
-=======
-    print("\nLabel balance (should be ~0.25):", round(train_exp['label'].mean(), 4))
-    print("Train shape:", train_exp.shape)
-    print("Val   shape:", val_exp.shape)
-    print("Test  shape:", test_exp.shape)
-
-    train_exp.to_csv(os.path.join(out_dir, 'train_expanded.csv'), index=False)
-    val_exp.to_csv  (os.path.join(out_dir, 'val_expanded.csv'),   index=False)
-    test_exp.to_csv (os.path.join(out_dir, 'test_expanded.csv'),  index=False)
-
-    print(f"\nDone! Files saved to {out_dir}")
->>>>>>> 8c0ffb2b31a2d9cc814a1ec130107c39e5c5f6b2
